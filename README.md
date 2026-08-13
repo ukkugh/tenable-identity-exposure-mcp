@@ -60,6 +60,15 @@ credential-testing oracle for the console. The block covers nested routes too,
 so `PATCH /api/infrastructures/{i}/directories/{d}` is refused, not just the
 top-level path.
 
+**Deviance records are never writable either.** `PATCH`/`PUT`/`DELETE` is
+refused on `/api/profiles/{p}/checkers/{c}/deviances` and
+`/api/profiles/{p}/checkers/{c}/ad-objects/{a}/deviances`, alongside the
+single-deviance route the topology block already covered. Those two bulk routes
+close *every* deviance for a checker or an AD object in one call: silently
+erasing findings is the worst thing this server could be talked into doing.
+`POST` on the same paths is a search and stays available — TIE models several
+reads as POST.
+
 **Credential endpoints are never *readable* either**, by any method or tool and
 regardless of `--allow-writes`:
 
@@ -75,6 +84,32 @@ who sees the transcript could drive the console directly. `tie_catalog` declares
 these endpoints as blocked so the model is told once rather than retrying around
 one refusal at a time.
 
+**Two more endpoints stay readable but come back redacted.** Per Tenable's
+published OpenAPI spec, `GET /api/ldap-configuration` returns
+`searchUserPassword` and `GET /api/application-settings` returns
+`smtpAccountPassword`. Both were already write-protected, but that only guarded
+writes — reading either one handed the model a live credential, and in the LDAP
+case `searchUserDN` + `searchUserPassword` is a complete *Active Directory*
+service-account bind pair, not merely a console one.
+
+Blocking them outright would cost real audit capability (whether LDAP is
+enabled, which SMTP relay is configured, the log-retention window), so the
+endpoints remain readable and only the credential fields are replaced:
+
+```json
+{ "enabled": true, "url": "ldaps://dc1.example",
+  "searchUserDN": "CN=svc-tie,OU=Service,DC=example",
+  "searchUserPassword": "<redacted: credential; this server never returns it>" }
+```
+
+The redaction matches field *names* (`password`, `passphrase`, `secret`,
+`privatekey`) so a credential field Tenable adds later is covered without a code
+change, and it is applied **only** to those two endpoints — Active Directory
+data legitimately carries `PasswordNeverExpires`, `passwordLastSet` and
+"Password not required", and those are the findings this server exists to
+report, not secrets to hide. A field that is absent or empty is left as-is, so
+"no bind password is configured" stays a readable answer.
+
 `tie_request` also refuses absolute URLs — only server-relative paths such as
 `/api/about` are accepted, so the API key cannot be sent to another host.
 
@@ -89,7 +124,13 @@ least-privilege TIE role as well.
   console has selected, so pass `profile_id` explicitly — use `tie_profiles` to list them.
 - By default, deviance/object results are **slimmed**: descriptions are rendered
   from their templates and oversized attribute values (SID lists, member dumps)
-  are dropped. Pass `verbose=true` for the full raw payload.
+  are dropped. Pass `verbose=true` for the full raw payload. This applies to
+  every deviance tool, `tie_deviances_bulk` included — at its default caps
+  (4,000 records) the raw payload runs to tens of megabytes.
+- Results that were **cut short say so**. Anything that stops at a page cap, a
+  result cap, or a failed sub-lookup reports it in a `notes` array, and a
+  directory list that cannot be read is an error rather than an empty timeline.
+  Read `notes` before concluding that something does not exist.
 
 ## Configuration
 
@@ -101,6 +142,8 @@ Set via environment variables (or the equivalent CLI flags):
 | `TIE_API_KEY` | `--tie-api-key` | API key (see below) |
 | `TIE_VERIFY_SSL` | `--no-verify-ssl` | `true` (default); `false` for self-signed certs |
 | `TIE_ALLOW_WRITES` | `--allow-writes` | `false` (default) — see [Read-only by default](#read-only-by-default) |
+| — | `--host` / `--port` | Bind address for `sse`/`http`; `127.0.0.1:8000` by default |
+| — | `--allowed-host` | Extra `Host` header value to accept on `sse`/`http` (repeatable) — see below |
 
 Auth uses the `X-API-Key` header.
 
@@ -138,6 +181,25 @@ tenable-tie-mcp
 tenable-tie-mcp --transport sse --port 8000
 tenable-tie-mcp --transport http --port 8000
 ```
+
+### Reaching a network transport from another host
+
+FastMCP validates the `Host` header against an allow-list that contains only
+loopback names, so `--host` alone is not enough: a server bound to `0.0.0.0`
+answers **421 Misdirected Request** to any client that addresses it by IP or DNS
+name. Name the host your clients actually use:
+
+```bash
+# clients connect to http://tie-mcp.internal:8000/sse
+tenable-tie-mcp --transport sse --host 0.0.0.0 --port 8000 \
+                --allowed-host tie-mcp.internal:8000
+```
+
+Passing `--host <name>` (rather than `0.0.0.0`) adds that name automatically.
+Loopback stays accepted either way, and the server logs a warning whenever the
+allow-list is widened — this is a `Host` header check, **not authentication**.
+Anyone who can reach the port inherits the configured API key's permissions, so
+put it behind an authenticating proxy.
 
 ### Tests
 
@@ -231,8 +293,11 @@ docker compose up --build   # reads TIE_URL / TIE_API_KEY from environment
   and `resource_value` is the id or name/ip.
 - Non-JSON responses are returned as `{"content_type": ..., "text": ...}` rather
   than crashing.
-- **Scoring and prioritization:** TIE checkers carry a `remediationCost` (easy / medium /
-  hard) but no native asset-level severity score. If your workflow requires
+- **Scoring and prioritization:** TIE checkers carry **no native severity or criticality
+  score** — the published checker schema has no such field. `remediationCost` is the only
+  effort hint, and note that it comes back as an *integer* (the console renders the
+  easy / medium / hard labels itself) and Tenable marks it **deprecated**, so it is a weak
+  basis for ranking on its own. If your workflow requires
   **AES (Asset Exposure Score)** or **ACR (Asset Criticality Rating)** — for example,
   to rank affected identities by business risk — connect your environment to
   [Tenable One](https://www.tenable.com/products/tenable-one). Tenable One aggregates

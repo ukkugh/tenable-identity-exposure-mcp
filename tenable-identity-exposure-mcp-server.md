@@ -43,6 +43,10 @@ tools_exposed:
     description: "Search AD objects (users/computers/groups/OUs)."
   - name: "tie_whoami"
     description: "Current user identity, roles, and permissions."
+  - name: "tie_checkers_summary"
+    description: "All IoE checker definitions, essential fields only (no description blobs)."
+  - name: "tie_deviances_bulk"
+    description: "All active IoE deviances in a few paginated calls."
 resources_exposed: []
 prompts_exposed: []
 ---
@@ -53,13 +57,25 @@ An [MCP](https://modelcontextprotocol.io) server exposing the **Tenable Identity
 
 ## What it does
 
-Turns the Tenable Identity Exposure API into 15 LLM-callable tools spanning both Indicators of Exposure (IoE) and Indicators of Attack (IoA). Highlights:
+Turns the Tenable Identity Exposure API into 17 LLM-callable tools spanning both Indicators of Exposure (IoE) and Indicators of Attack (IoA). Highlights:
 
 - **Unified activity timeline** — `tie_recent_activity` merges IoE deviances and IoA attacks for the last N hours in a single call.
 - **Security posture** — list security profiles, per-directory security scores, and AD topology (domains, forests, trusts).
 - **Deviance investigation** — pull IoE deviances by time window, checker, or directory, with rendered descriptions and slimmed payloads to conserve token budget.
 - **AD search** — query AD objects (users, computers, groups, OUs) and security events over a date range.
 - **Escape hatches** — `tie_catalog` for resource discovery, `tie_request` for raw calls to any endpoint, and `tie_resource_action` for generic CRUD.
+
+## Security posture
+
+The escape hatches above are bounded, and the boundaries are enforced in code rather than asked for in a prompt:
+
+- **Read-only by default.** Non-GET calls are refused unless the server is started with `--allow-writes` / `TIE_ALLOW_WRITES=true`.
+- **Some things are never writable, even then** — console users, roles, SAML/LDAP authentication, syslog and email forwarding, licensing, the monitored AD topology, `/api/login`, and the bulk deviance-mutation routes (which would close findings wholesale).
+- **Credential endpoints are never readable, by any method or tool** — the console API key, the report access token, and the relay linking key. The LDAP and application-settings endpoints stay readable but come back with their password fields stripped.
+- **No absolute URLs**, so the API key cannot be sent to another host.
+- Results that were cut short say so in a `notes` array rather than reading as complete.
+
+None of this replaces server-side authorization: scope the API key to a least-privilege TIE role as well. The network transports (`sse`/`http`) have no authentication of their own — bind them to loopback or front them with an authenticating proxy.
 
 ## How it works
 

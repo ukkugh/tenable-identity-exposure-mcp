@@ -15,6 +15,10 @@ class FakeClient:
     `responses` maps a path to the value returned for it; `default` is used for
     anything unmapped. Set `raise_on_call=True` to assert a guard fired before
     any network access was attempted.
+
+    A mapped value that is an Exception is raised instead of returned, so the
+    error handling every tool wraps around the client can be exercised without
+    standing up a transport.
     """
 
     def __init__(
@@ -39,9 +43,10 @@ class FakeClient:
     ) -> Any:
         self.calls.append({"method": method.upper(), "path": path, "params": params, "json": json})
         queued = self.pages.get(path)
-        if queued:
-            return queued.pop(0)
-        return self.responses.get(path, self.default)
+        value = queued.pop(0) if queued else self.responses.get(path, self.default)
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         return await self.request("GET", path, params=params)

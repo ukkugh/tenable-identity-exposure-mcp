@@ -7,7 +7,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from tenable_tie_mcp.util import parse_iso, render_description
+from tenable_tie_mcp.util import (
+    _VALUE_LIMIT,
+    parse_iso,
+    render_description,
+    resolve_window,
+    slim_object,
+)
 
 
 @pytest.fixture
@@ -53,3 +59,71 @@ class TestRenderDescription:
             "attributes": [{"name": "GpoPath", "value": "\\\\corp\\SYSVOL\\x"}],
         }
         assert render_description(deviance) == "The GPO \\\\corp\\SYSVOL\\x is unlinked"
+
+
+class TestNonsensicalWindowsAreRefused:
+    """An inverted or negative window matched nothing and returned an empty
+    result, which in a security tool reads as "nothing happened" rather than
+    "you asked wrongly"."""
+
+    def test_inverted_window_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="inverted"):
+            resolve_window(
+                date_start="2026-07-28T12:00:00Z", date_end="2026-07-28T06:00:00Z"
+            )
+
+    def test_negative_hours_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="negative"):
+            resolve_window(hours=-12)
+
+    def test_absurd_hours_is_rejected_not_crashed(self) -> None:
+        with pytest.raises(ValueError):
+            resolve_window(hours=1e18)
+
+    def test_ordinary_window_still_resolves(self) -> None:
+        start, end = resolve_window(hours=12)
+
+        assert start < end
+
+    def test_explicit_range_still_resolves(self) -> None:
+        start, end = resolve_window(
+            date_start="2026-07-28T06:00:00Z", date_end="2026-07-28T12:00:00Z"
+        )
+
+        assert (end - start).total_seconds() == 6 * 3600
+
+
+class TestOversizedValuesDoNotSurviveInTheDescription:
+    """slim_object used to render the description from the RAW attributes and
+    only then truncate them, so a value the cap had just replaced with a marker
+    came back at full length inside `description`. The giant values
+    (AccountSidList, member dumps) are exactly the ones the templates reference,
+    so the token budget failed on precisely the values it exists to bound."""
+
+    def _deviance(self, value: str) -> dict[str, object]:
+        return {
+            "description": {"template": "Members: <%= AccountSidList %>"},
+            "attributes": [{"name": "AccountSidList", "value": value}],
+        }
+
+    def test_oversized_value_does_not_reappear_in_the_description(self) -> None:
+        huge = "S-1-5-21-" + "9" * 4000
+
+        out = slim_object(self._deviance(huge))
+
+        assert huge not in out["description"]
+        assert "omitted" in out["description"]
+        assert len(out["description"]) < _VALUE_LIMIT
+
+    def test_normal_sized_value_still_renders(self) -> None:
+        """The fix must not cost readability for ordinary values."""
+        out = slim_object(self._deviance("S-1-5-21-1004336348-1177238915-682003330-512"))
+
+        assert out["description"] == "Members: S-1-5-21-1004336348-1177238915-682003330-512"
+
+    def test_verbose_still_returns_everything(self) -> None:
+        huge = "S-1-5-21-" + "9" * 4000
+
+        out = slim_object(self._deviance(huge), verbose=True)
+
+        assert out["attributes"][0]["value"] == huge

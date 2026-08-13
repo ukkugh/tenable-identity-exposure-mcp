@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -10,6 +11,21 @@ import httpx
 import structlog
 
 log = structlog.get_logger(__name__)
+
+# "%25" is an encoded percent sign, i.e. the start of a second encoding layer.
+_DOUBLE_ENCODED = re.compile(r"%25", re.IGNORECASE)
+
+# httpx.InvalidURL and httpx.CookieConflict derive from Exception, NOT from
+# httpx.HTTPError, so the handler below would miss them and they would reach the
+# MCP layer as raw exceptions. InvalidURL is reachable from caller input: a
+# control character in a path (which _SAFE_ID's old trailing-newline hole let
+# through) makes httpx reject the URL rather than send it.
+_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
+    httpx.HTTPError,
+    httpx.InvalidURL,
+    httpx.CookieConflict,
+    httpx.StreamError,
+)
 
 
 class TIEConfigError(ValueError):
@@ -47,6 +63,20 @@ class TIEConfig:
         if not self.api_key:
             raise TIEConfigError(f"TIE API key not set. Provide api_key or set {pfx}API_KEY.")
 
+        # An http:// URL sends the API key in cleartext on every request. That is
+        # strictly worse than the disabled-TLS-verification case the startup log
+        # already reports, and it used to be invisible: verify_ssl stays True
+        # because there is no TLS to verify, so the log read "verify_ssl=True"
+        # while the key went out in the clear.
+        self.is_cleartext = self.base_url.lower().startswith("http://")
+        if self.is_cleartext:
+            log.warning(
+                "tie_url_is_cleartext",
+                base_url=self.base_url,
+                detail="the API key is sent unencrypted on every request; use https:// "
+                "unless this is a loopback test server",
+            )
+
 
 class TIEClient:
     def __init__(self, config: TIEConfig) -> None:
@@ -75,6 +105,18 @@ class TIEClient:
             raise ValueError(
                 "absolute URLs are not allowed; pass a server-relative path such as /api/about"
             )
+        # A path that is still percent-encoded after one decode is the one shape
+        # where the caller-side checks and the wire disagree: every guard here
+        # and in server.py decides on a decoded view, but httpx sends the RAW
+        # string, so "%252e%252e" is inspected as "%2e%2e" and delivered as
+        # something an upstream that decodes twice would read as "..". No TIE
+        # route needs a literal percent sign in its path, so refuse the whole
+        # class rather than trying to predict the upstream's decoding.
+        if _DOUBLE_ENCODED.search(path):
+            raise ValueError(
+                "doubly percent-encoded paths are not allowed; decode the path before "
+                "passing it (a '%25' sequence would be decoded again upstream)"
+            )
         # httpx strips dot segments before writing the request line, so a path
         # containing them would reach an endpoint different from the one any
         # caller-side check inspected. Refuse instead of silently rewriting.
@@ -98,7 +140,7 @@ class TIEClient:
 
         try:
             resp = await self._http.request(method, path, params=params, json=json)
-        except httpx.HTTPError as exc:
+        except _TRANSPORT_ERRORS as exc:
             # Every tool catches TIEApiError and nothing else, so transport
             # failures would otherwise escape as a bare MCP error. Some of them
             # (ConnectTimeout) stringify to nothing at all, which is why the
@@ -120,10 +162,13 @@ class TIEClient:
         if resp.status_code == 204 or not resp.content:
             return {"status": "ok"}
 
+        # Some endpoints (e.g. /api/metrics) return non-JSON payloads. Parsing is
+        # attempted unconditionally: branching on the content-type first left the
+        # json-labelled case OUTSIDE this try, so a body that claimed to be JSON
+        # and was not -- a truncated response, a proxy's HTML error page served
+        # with the wrong header -- raised JSONDecodeError past every tool's
+        # `except TIEApiError` and reached the MCP client as a raw exception.
         ctype = resp.headers.get("content-type", "")
-        if "json" in ctype:
-            return resp.json()
-        # Some endpoints (e.g. /api/metrics) return non-JSON payloads.
         try:
             return resp.json()
         except ValueError:

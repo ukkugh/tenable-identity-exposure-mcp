@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -45,6 +46,10 @@ def resolve_window(
 
     Explicit date_start/date_end win; otherwise the window is the last `hours`
     (or `default_hours`) ending now. All times are UTC-aware.
+
+    Raises ValueError for a window that cannot mean what the caller intended --
+    an inverted or negative one silently returned zero results, which in a
+    security tool reads as "nothing happened" rather than "you asked wrongly".
     """
     now = datetime.now(UTC)
     end = parse_iso(date_end) if date_end else now
@@ -52,7 +57,22 @@ def resolve_window(
         start = parse_iso(date_start)
     else:
         span = hours if hours is not None else default_hours
-        start = end - timedelta(hours=span)
+        if not math.isfinite(span):
+            raise ValueError(f"hours must be a finite number, got {span!r}")
+        if span < 0:
+            raise ValueError(
+                f"hours must not be negative, got {span}. A look-back window extends "
+                "backwards from now; pass a positive number."
+            )
+        try:
+            start = end - timedelta(hours=span)
+        except OverflowError as exc:
+            raise ValueError(f"hours={span} is too large to form a date range") from exc
+    if start > end:
+        raise ValueError(
+            f"date_start ({iso_utc(start)}) is after date_end ({iso_utc(end)}); "
+            "an inverted window matches nothing"
+        )
     return start, end
 
 
@@ -96,12 +116,17 @@ def slim_object(obj: Any, verbose: bool = False) -> Any:
     if verbose or not isinstance(obj, dict):
         return obj
     out = dict(obj)
-    rendered = render_description(out)
-    if rendered is not None:
-        out["description"] = rendered
+    # Truncate BEFORE rendering. The other order rendered the description from
+    # the raw attributes, so a value the cap had just replaced with a marker was
+    # spliced back into the description at its full length -- the giant ones
+    # (AccountSidList, member dumps) are exactly what the templates reference,
+    # so the token-budget guarantee failed on precisely the values it exists for.
     for key in ("attributes", "objectAttributes"):
         if isinstance(out.get(key), list):
             out[key] = _slim_attributes(out[key])
+    rendered = render_description(out)
+    if rendered is not None:
+        out["description"] = rendered
     return out
 
 

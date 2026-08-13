@@ -83,6 +83,38 @@ NESTED_ENDPOINTS: dict[str, str] = {
     "ad-objects (search)": "POST /api/profiles/{profileId}/checkers/{checkerId}/ad-objects/search             -> use tie_request",
 }
 
+# Catalogued resources that are never writable, whatever --allow-writes says:
+# these reconfigure authentication, access control, alert/log forwarding, or the
+# monitored AD topology itself. Enforced in server.py; declared here so
+# catalog_as_text() can mark them, because advertising "GET,PATCH" for a
+# resource whose PATCH is unconditionally refused invites exactly the retry loop
+# BLOCKED_ENDPOINTS exists to prevent.
+PROTECTED_RESOURCES: frozenset[str] = frozenset(
+    {
+        "users",
+        "roles",
+        "saml-configuration",
+        "ldap-configuration",
+        "syslogs",
+        "email-notifiers",
+        "lockout-policy",
+        "application-settings",
+        "attack-type-configuration",
+        "license",
+        "infrastructures",
+        "directories",
+    }
+)
+
+# Write-protected paths that are not catalogued resources. /api/login accepts a
+# username and password pair, which with --allow-writes made this server a
+# credential-testing oracle for the console it is supposed to be reading.
+PROTECTED_EXTRA_PATHS: tuple[str, ...] = (
+    "/api/login",
+    "/api/logout",
+    "/api/relays",
+)
+
 # Endpoints this server refuses for every method, credential-bearing ones
 # included. Advertised here so the model is told once, instead of discovering
 # the boundary one refusal at a time and retrying around it.
@@ -92,21 +124,54 @@ BLOCKED_ENDPOINTS: dict[str, str] = {
     "/api/relays/linking-key": "returns the relay enrolment secret",
 }
 
+# Endpoints that stay readable but whose responses carry a plaintext credential.
+#
+# Per Tenable's published OpenAPI spec, GET /api/ldap-configuration returns
+# searchUserPassword (with searchUserDN, that is a complete AD service-account
+# bind pair -- a domain credential, not merely a console one) and GET
+# /api/application-settings returns smtpAccountPassword. Both are already
+# write-protected, but that only ever guarded writes: reading them puts a
+# credential in the transcript, which is the same thing BLOCKED_ENDPOINTS exists
+# to prevent.
+#
+# Blocked outright rather than redacted, they would take real capability with
+# them -- whether LDAP is enabled, which SMTP relay is used, the log retention
+# window and default roles are all legitimate audit material. So the endpoints
+# stay readable and only the credential-bearing fields are removed.
+REDACTED_RESPONSE_ENDPOINTS: dict[str, str] = {
+    "/api/ldap-configuration": "searchUserPassword (the AD service account's bind password)",
+    "/api/application-settings": "smtpAccountPassword (the SMTP account password)",
+}
+
 
 def catalog_as_text() -> str:
     lines = [
         "Flat resources (use with tie_resource_action).",
         "Methods shown are what the API actually serves: collection | item(/{id}).",
-        "'-' means that level has no route, so the matching action is refused locally.\n",
+        "'-' means that level has no route, so the matching action is refused locally.",
+        "[RO] marks a resource this server never writes, whatever --allow-writes says:",
+        "     its non-GET methods are listed because the API serves them, but they are",
+        "     refused here. Do not plan a write against one.\n",
     ]
     for name, r in sorted(TIE_RESOURCES.items()):
         coll = ",".join(sorted(r.collection)) or "-"
         item = ",".join(sorted(r.item)) or "-"
-        lines.append(f"  {name:<22} {r.path:<32} [{coll} | {item}]  {r.description}")
+        flag = "[RO] " if name in PROTECTED_RESOURCES else "     "
+        lines.append(f"  {flag}{name:<22} {r.path:<32} [{coll} | {item}]  {r.description}")
     lines.append("\nNested resources (use the dedicated tools noted):\n")
     for name, doc in NESTED_ENDPOINTS.items():
         lines.append(f"  {name:<20} {doc}")
     lines.append("\nNever accessible through this server, by any method or tool:\n")
     for path, why in BLOCKED_ENDPOINTS.items():
         lines.append(f"  {path:<30} {why}")
+    lines.append("\nReadable, but returned with the credential fields stripped:\n")
+    for path, what in REDACTED_RESPONSE_ENDPOINTS.items():
+        lines.append(f"  {path:<30} {what}")
+    lines.append("\nNever writable, in addition to the [RO] resources above:\n")
+    for extra in PROTECTED_EXTRA_PATHS:
+        lines.append(f"  {extra}")
+    lines.append(
+        "  PATCH/PUT/DELETE on any /deviances route (they close findings in bulk; "
+        "POST there is a search and is allowed)"
+    )
     return "\n".join(lines)
