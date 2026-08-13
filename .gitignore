@@ -19,3 +19,9 @@ build/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+# pytest-cov is a declared dev dependency, so these appear as soon as anyone
+# runs the suite with --cov. .coverage is written on a plain `pytest` run too
+# if the environment carries a coverage .pth, which is how it turned up here.
+.coverage
+.coverage.*
+htmlcov/
