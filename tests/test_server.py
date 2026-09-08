@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+import structlog.testing
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import ValidationError
 
@@ -529,7 +530,7 @@ class TestDeviancesBulkPagination:
 
         result = await server.tie_deviances_bulk(batch_size=1, max_batches=2)
 
-        assert "note" in result
+        assert any("max_batches" in n for n in result["notes"])
 
 
 def _ad_object(oid: int, cn: str, *, directory_id: int = 6, klass: str = "user",
@@ -1713,3 +1714,735 @@ class TestEntryPoint:
         server.main()
 
         assert server._read_only is False
+
+
+# ---------------------------------------------------------------------------
+# Second adversarial audit (fable_적대적검증.md, 2026-09-08)
+# ---------------------------------------------------------------------------
+
+
+class TestBulkPaginationTrustsTheLinkOverTheHeuristic:
+    """tie_deviances_bulk ended on one condition: "this page is shorter than the
+    batch_size I asked for". An API that caps the page size below the request
+    therefore returned its first page and the tool stopped, silently, with no
+    note -- on the tool the instructions recommend for remediation planning.
+    The live API sends `_links`, which the sibling ad-objects walker already
+    trusts; this one has to as well, and say so when it falls back to guessing."""
+
+    def _page(self, ids: list[int], *, more: bool) -> dict[str, Any]:
+        links = {"next": f"https://tie.example/api/deviances/changed?lastIdentifierSeen={ids[-1]}"} if more and ids else {}
+        return {"_embedded": {"deviance": [{"id": i, "profileId": 1} for i in ids]}, "_links": links}
+
+    async def test_short_page_with_a_next_link_keeps_paging(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The API capped the page at 2 although 200 were requested."""
+        client = FakeClient(
+            pages={
+                "/api/deviances/changed": [
+                    self._page([1, 2], more=True),
+                    self._page([3, 4], more=True),
+                    self._page([], more=False),
+                ]
+            }
+        )
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_deviances_bulk(batch_size=200)
+
+        assert [d["id"] for d in result["deviances"]] == [1, 2, 3, 4]
+        assert result["notes"] == []
+
+    async def test_short_page_without_links_stops_and_says_it_guessed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeClient(pages={"/api/deviances/changed": [{"_embedded": {"deviance": [{"id": 1}]}}]})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_deviances_bulk(batch_size=200)
+
+        assert result["count"] == 1
+        assert any("_links" in n for n in result["notes"]), result["notes"]
+
+    async def test_explicit_end_of_feed_is_final_without_a_note(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeClient(pages={"/api/deviances/changed": [self._page([1], more=False)]})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_deviances_bulk(batch_size=200)
+
+        assert result["count"] == 1
+        assert result["notes"] == []
+
+    async def test_profile_filter_does_not_end_pagination_early(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A full raw page whose filtered subset is short must keep paging."""
+        full = {"_embedded": {"deviance": [{"id": 1, "profileId": 2}, {"id": 2, "profileId": 2}]}}
+        tail = {"_embedded": {"deviance": [{"id": 3, "profileId": 1}]}}
+        client = FakeClient(pages={"/api/deviances/changed": [full, tail]})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_deviances_bulk(profile_id=1, batch_size=2)
+
+        assert [d["id"] for d in result["deviances"]] == [3]
+        assert len(client.calls) == 2
+
+    async def test_batch_cap_is_reported_in_notes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        full = {"_embedded": {"deviance": [{"id": 1, "profileId": 1}]}}
+        client = FakeClient(pages={"/api/deviances/changed": [full, full, full]})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_deviances_bulk(batch_size=1, max_batches=2)
+
+        assert any("max_batches" in n for n in result["notes"]), result["notes"]
+
+
+class TestStateChangingGetsAreRefused:
+    """Read-only mode is defined as "non-GET is refused", which assumes GET is
+    harmless. The spec has one GET that is not: /api/saml-configuration/
+    generate-certificate generates a new SAML certificate -- under a resource
+    that is never writable even with --allow-writes. Both guards only run for
+    write verbs, so it went straight through."""
+
+    PATH = "/api/saml-configuration/generate-certificate"
+
+    @pytest.fixture(autouse=True, params=[True, False], ids=["read-only", "writes-enabled"])
+    def _both_modes(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(server, "_read_only", request.param)
+
+    @pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE"])
+    async def test_refused_for_every_method(self, method: str, fake_client: FakeClient) -> None:
+        result = await server.tie_request(method=method, path=self.PATH)  # type: ignore[arg-type]
+
+        assert "error" in result, f"{method} {self.PATH} was not refused"
+        assert fake_client.calls == []
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/API/SAML-CONFIGURATION/GENERATE-CERTIFICATE",
+            "/api//saml-configuration/generate-certificate/",
+            "/api/saml-configuration/generate-certificate?x=1",
+        ],
+    )
+    async def test_spellings_are_refused(self, path: str, fake_client: FakeClient) -> None:
+        result = await server.tie_request(method="GET", path=path)
+
+        assert "error" in result
+        assert fake_client.calls == []
+
+    async def test_reading_the_saml_configuration_itself_still_works(
+        self, fake_client: FakeClient
+    ) -> None:
+        await server.tie_request(method="GET", path="/api/saml-configuration")
+
+        assert client_call(fake_client, 0) == ("GET", "/api/saml-configuration")
+
+    def test_advertised_in_the_catalog(self) -> None:
+        assert "generate-certificate" in catalog.catalog_as_text()
+
+    def test_enforced_and_advertised_lists_cannot_drift(self) -> None:
+        assert server._SIDE_EFFECT_PATHS == tuple(catalog.SIDE_EFFECT_ENDPOINTS)
+
+
+class TestRecentActivityAnnouncesUnknownFeedShapes:
+    """The directory branch of tie_recent_activity already refuses an unreadable
+    listing instead of reporting "no activity". The alert and attack branches
+    still degraded a non-list payload into an empty timeline with empty notes."""
+
+    async def test_alert_envelope_is_announced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient(
+            responses={
+                "/api/directories": [{"id": 1}],
+                "/api/profiles/1/alerts": {"_embedded": {"alert": []}},
+                "/api/profiles/1/attacks": [],
+            }
+        )
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_recent_activity(hours=1)
+
+        assert any("IoE" in n and "INCOMPLETE" in n for n in result["notes"]), result["notes"]
+
+    async def test_attack_envelope_is_announced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient(
+            responses={
+                "/api/directories": [{"id": 1}],
+                "/api/profiles/1/alerts": [],
+                "/api/profiles/1/attacks": {"_embedded": {"attack": []}},
+            }
+        )
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_recent_activity(hours=1)
+
+        assert any("IoA" in n and "directory 1" in n for n in result["notes"]), result["notes"]
+
+    async def test_empty_feeds_stay_silent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient(
+            responses={
+                "/api/directories": [{"id": 1}],
+                "/api/profiles/1/alerts": [],
+                "/api/profiles/1/attacks": [],
+            }
+        )
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_recent_activity(hours=1)
+
+        assert result["notes"] == []
+
+
+class TestAlertBulkMutationIsProtected:
+    """PATCH /api/profiles/{p}/alerts marks EVERY alert of a profile read or
+    archived in one call -- it empties the operator's inbox the way the bulk
+    deviance routes empty the findings. Same treatment."""
+
+    @pytest.fixture(autouse=True)
+    def _writes_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(server, "_read_only", False)
+
+    @pytest.mark.parametrize("method", ["PATCH", "PUT", "DELETE"])
+    async def test_bulk_alert_update_is_refused(self, method: str, fake_client: FakeClient) -> None:
+        result = await server.tie_request(method=method, path="/api/profiles/1/alerts", body={"read": True})  # type: ignore[arg-type]
+
+        assert "error" in result
+        assert fake_client.calls == []
+
+    async def test_single_alert_update_still_works(self, fake_client: FakeClient) -> None:
+        await server.tie_request(method="PATCH", path="/api/alerts/5", body={"read": True})
+
+        assert client_call(fake_client, 0) == ("PATCH", "/api/alerts/5")
+
+
+class TestObjectClassMatchesTheStructuralClass:
+    """objectClass carries the whole inheritance chain, so a computer is also
+    `user`. Substring matching made object_class="user" -- the docstring's own
+    example -- return every computer account as well."""
+
+    def _obj(self, oid: int, cn: str, chain: str) -> dict[str, Any]:
+        return {
+            "id": oid,
+            "directoryId": 6,
+            "objectId": f"6:{oid:08x}",
+            "objectAttributes": [
+                {"name": "cn", "value": f'"{cn}"'},
+                {"name": "objectclass", "value": chain},
+            ],
+        }
+
+    def _client(self, monkeypatch: pytest.MonkeyPatch, chain_user: str, chain_computer: str) -> FakeClient:
+        client = FakeClient(
+            responses={
+                "/api/ad-objects": _ad_page(
+                    [self._obj(1, "alice", chain_user), self._obj(2, "pc01", chain_computer)]
+                )
+            }
+        )
+        monkeypatch.setattr(server, "_client", client)
+        return client
+
+    async def test_user_does_not_match_a_computer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._client(
+            monkeypatch,
+            '["top","person","organizationalPerson","user"]',
+            '["top","person","organizationalPerson","user","computer"]',
+        )
+
+        result = await server.tie_search_ad_objects(query="", object_class="user")
+
+        assert [o["id"] for o in result["objects"]] == [1]
+
+    async def test_computer_still_matches_a_computer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._client(
+            monkeypatch,
+            '["top","person","organizationalPerson","user"]',
+            '["top","person","organizationalPerson","user","computer"]',
+        )
+
+        result = await server.tie_search_ad_objects(query="", object_class="Computer")
+
+        assert [o["id"] for o in result["objects"]] == [2]
+
+    async def test_delimited_chain_is_handled_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._client(
+            monkeypatch,
+            "top;person;organizationalPerson;user",
+            "top;person;organizationalPerson;user;computer",
+        )
+
+        result = await server.tie_search_ad_objects(query="", object_class="user")
+
+        assert [o["id"] for o in result["objects"]] == [1]
+
+
+class TestDirectoryDeviancesFilterResolvedLikeBulk:
+    """The directory route takes the same `resolved` enum as /deviances/changed
+    and the tool never sent it, so closed findings could come back as current."""
+
+    async def test_active_only_by_default(self, fake_client: FakeClient) -> None:
+        await server.tie_deviances_by_directory(infrastructure_id=1, directory_id=2)
+
+        assert fake_client.calls[0]["params"]["resolved"] == "0"
+
+    async def test_resolved_true_omits_the_filter(self, fake_client: FakeClient) -> None:
+        await server.tie_deviances_by_directory(infrastructure_id=1, directory_id=2, resolved=True)
+
+        assert "resolved" not in fake_client.calls[0]["params"]
+
+
+class TestTransportSecurityIsDeclaredNotInherited:
+    """FastMCP installs its loopback Host allow-list only when the constructor's
+    host is loopback or absent; FastMCP(host="0.0.0.0") yields None and the
+    middleware then disables the check. This module assigns host AFTER
+    construction, which is the only reason the check was on -- and the entire
+    suite stayed green with the protection gone. Declare it instead."""
+
+    def test_settings_are_this_modules_own_object(self) -> None:
+        """pydantic copies the object, and the entry-point tests widen the
+        copy in place, so the check is containment -- which only proves
+        anything because TRANSPORT_SECURITY differs from the SDK default (it
+        also allows https loopback origins)."""
+        live = server.mcp.settings.transport_security
+        declared = server.TRANSPORT_SECURITY
+
+        assert live.enable_dns_rebinding_protection is declared.enable_dns_rebinding_protection
+        assert set(declared.allowed_hosts) <= set(live.allowed_hosts)
+        assert set(declared.allowed_origins) <= set(live.allowed_origins)
+        assert "https://127.0.0.1:*" in declared.allowed_origins
+
+    def test_protection_is_on(self) -> None:
+        security = server.TRANSPORT_SECURITY
+
+        assert security.enable_dns_rebinding_protection is True
+        assert any(h.startswith("127.0.0.1") for h in security.allowed_hosts)
+
+    def test_missing_setting_is_announced_not_ignored(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(server.mcp.settings, "transport_security", None)
+
+        with structlog.testing.capture_logs() as logs:
+            server._configure_transport_security("0.0.0.0", 8000, ["tie.example:8000"])
+
+        assert any(e["event"] == "allowed_host_ignored" for e in logs), logs
+
+    def test_bind_all_without_allowed_hosts_warns(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clone = server.mcp.settings.transport_security.model_copy(deep=True)
+        monkeypatch.setattr(server.mcp.settings, "transport_security", clone)
+
+        with structlog.testing.capture_logs() as logs:
+            server._configure_transport_security("0.0.0.0", 8000, [])
+
+        assert any(e["event"] == "bound_wide_without_allowed_hosts" for e in logs), logs
+
+
+class TestToolAnnotationsTellTheClientWhatIsSafe:
+    """MCP clients decide auto-approval from readOnlyHint/destructiveHint. This
+    server enforces its boundary in code but never told the client which of
+    its 17 tools can write, so tie_whoami and tie_request DELETE looked alike."""
+
+    WRITE_CAPABLE: ClassVar[set[str]] = {"tie_request", "tie_resource_action"}
+
+    async def test_read_tools_are_marked_read_only(self) -> None:
+        for tool in await server.mcp.list_tools():
+            if tool.name in self.WRITE_CAPABLE:
+                continue
+            assert tool.annotations is not None, f"{tool.name} has no annotations"
+            assert tool.annotations.readOnlyHint is True, tool.name
+
+    async def test_escape_hatches_are_marked_write_capable(self) -> None:
+        tools = {t.name: t for t in await server.mcp.list_tools()}
+        for name in self.WRITE_CAPABLE:
+            annotations = tools[name].annotations
+            assert annotations is not None, name
+            assert annotations.readOnlyHint is False, name
+            assert annotations.destructiveHint is True, name
+
+
+class TestProfileDeletionIsProtected:
+    """A profile is the scope of every IoE/IoA record. Deleting one is a
+    topology-class change. Detection tuning (checker/attack-type options and
+    profile commit) is deliberately still permitted with --allow-writes, and
+    the catalogue says so."""
+
+    @pytest.fixture(autouse=True)
+    def _writes_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(server, "_read_only", False)
+
+    async def test_delete_profile_via_raw_request_is_refused(self, fake_client: FakeClient) -> None:
+        result = await server.tie_request(method="DELETE", path="/api/profiles/3")
+
+        assert "error" in result
+        assert fake_client.calls == []
+
+    async def test_delete_profile_via_resource_action_is_refused(self, fake_client: FakeClient) -> None:
+        result = await server.tie_resource_action(resource="profiles", action="delete", id=3)
+
+        assert "error" in result
+        assert fake_client.calls == []
+
+    async def test_renaming_a_profile_still_works(self, fake_client: FakeClient) -> None:
+        await server.tie_request(method="PATCH", path="/api/profiles/3", body={"name": "x"})
+
+        assert client_call(fake_client, 0) == ("PATCH", "/api/profiles/3")
+
+    async def test_detection_tuning_is_permitted(self, fake_client: FakeClient) -> None:
+        await server.tie_request(
+            method="POST", path="/api/profiles/1/checkers/2/checker-options", body={}
+        )
+
+        assert client_call(fake_client, 0) == ("POST", "/api/profiles/1/checkers/2/checker-options")
+
+    def test_tuning_decision_is_advertised(self) -> None:
+        text = catalog.catalog_as_text()
+
+        assert "checker-options" in text
+        assert "tuning" in text.lower()
+
+
+class TestAlertsExposeTheReadFilter:
+    """The README's own example prompt, "show unread alerts", was impossible
+    with tie_alerts: the API has a `read` filter and the tool did not."""
+
+    async def test_unread_filter_is_sent(self, fake_client: FakeClient) -> None:
+        await server.tie_alerts(read=False)
+
+        assert fake_client.calls[0]["params"]["read"] == "false"
+
+    async def test_no_filter_by_default(self, fake_client: FakeClient) -> None:
+        await server.tie_alerts()
+
+        assert "read" not in fake_client.calls[0]["params"]
+
+
+class TestProfilesExplainEmptyResults:
+    """`dirty` and `hasEverBeenCommitted` are what tell an operator why a
+    profile returns nothing, and the user's preferredProfileId is the closest
+    thing the API has to "the profile the console has selected". tie_profiles
+    dropped all three and kept the deprecated `deleted`."""
+
+    def _client(self, monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> FakeClient:
+        responses = {
+            "/api/profiles": [
+                {"id": 1, "name": "Tenable", "dirty": False, "hasEverBeenCommitted": True, "deleted": False},
+                {"id": 2, "name": "Draft", "dirty": True, "hasEverBeenCommitted": False, "deleted": False},
+            ],
+            "/api/preferences": {"language": "en", "preferredProfileId": 2},
+        }
+        responses.update(overrides)
+        client = FakeClient(responses=responses)
+        monkeypatch.setattr(server, "_client", client)
+        return client
+
+    async def test_commit_state_is_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._client(monkeypatch)
+
+        result = await server.tie_profiles()
+
+        draft = next(p for p in result["profiles"] if p["id"] == 2)
+        assert draft["dirty"] is True
+        assert draft["hasEverBeenCommitted"] is False
+
+    async def test_preferred_profile_is_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._client(monkeypatch)
+
+        result = await server.tie_profiles()
+
+        assert result["preferredProfileId"] == 2
+
+    async def test_preferences_failure_does_not_hide_the_profiles(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._client(monkeypatch, **{"/api/preferences": TIEApiError(403, "GET", "/api/preferences", "no")})
+
+        result = await server.tie_profiles()
+
+        assert [p["id"] for p in result["profiles"]] == [1, 2]
+        assert result["preferredProfileId"] is None
+        assert result["notes"]
+
+
+class TestConfigFailuresExitCleanly:
+    """A newline in TIE_URL used to escape main() as a raw httpx.InvalidURL
+    traceback, because the clean exit path caught only TIEConfigError."""
+
+    def test_invalid_url_from_the_http_client_exits_with_status_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        def boom(config: Any) -> Any:
+            raise httpx.InvalidURL("Invalid non-printable ASCII character in URL")
+
+        monkeypatch.setattr(server, "TIEClient", boom)
+        monkeypatch.setattr(server.mcp, "run", lambda **_: None)
+        monkeypatch.setattr(
+            "sys.argv", ["tenable-tie-mcp", "--tie-url", "https://tie.example", "--tie-api-key", "k"]
+        )
+
+        with pytest.raises(SystemExit) as exited:
+            server.main()
+
+        assert exited.value.code == 1
+
+    def test_control_character_in_the_key_exits_with_status_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(server.mcp, "run", lambda **_: None)
+        monkeypatch.setattr(
+            "sys.argv", ["tenable-tie-mcp", "--tie-url", "https://tie.example", "--tie-api-key", "ab\ncd"]
+        )
+
+        with pytest.raises(SystemExit) as exited:
+            server.main()
+
+        assert exited.value.code == 1
+
+
+class TestCredentialRedactionCoversEveryValueType:
+    """The spec types the two password fields as strings today; a build that
+    returned an object or a number there would have sailed through."""
+
+    @pytest.mark.parametrize("value", [{"encrypted": "abc"}, 12345, ["a", "b"], True])
+    def test_non_string_secret_is_redacted(self, value: Any) -> None:
+        out = server._strip_credential_fields({"searchUserPassword": value})
+
+        assert out["searchUserPassword"] == server._REDACTED_VALUE
+
+    @pytest.mark.parametrize("value", [None, "", [], {}])
+    def test_empty_secret_is_left_alone(self, value: Any) -> None:
+        out = server._strip_credential_fields({"searchUserPassword": value})
+
+        assert out["searchUserPassword"] == value
+
+
+class TestRecentActivityWindowEnd:
+    """`end` was frozen at "now" before any request went out, and every alert
+    newer than it was dropped without a word -- clock skew or an alert that
+    arrived mid-call vanished from the timeline."""
+
+    def _client(self, monkeypatch: pytest.MonkeyPatch, when: datetime) -> FakeClient:
+        client = FakeClient(
+            responses={"/api/directories": [{"id": 1}], "/api/profiles/1/attacks": []},
+            # One page, then an empty one: a `responses` entry would replay the
+            # same alert on every page until the page cap.
+            pages={
+                "/api/profiles/1/alerts": [
+                    [{"id": 1, "date": when.strftime("%Y-%m-%dT%H:%M:%S.000Z"), "directoryId": 1}]
+                ]
+            },
+            default=[],
+        )
+        monkeypatch.setattr(server, "_client", client)
+        return client
+
+    async def test_an_alert_newer_than_now_is_still_recent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._client(monkeypatch, datetime.now(UTC) + timedelta(minutes=5))
+
+        result = await server.tie_recent_activity(hours=1)
+
+        assert result["counts"]["ioe"] == 1
+
+    async def test_an_alert_after_an_explicit_end_is_counted_in_notes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = datetime.now(UTC)
+        self._client(monkeypatch, now)
+        end = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        start = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        result = await server.tie_recent_activity(date_start=start, date_end=end)
+
+        assert result["counts"]["ioe"] == 0
+        assert any("after the window end" in n for n in result["notes"]), result["notes"]
+
+    async def test_explicit_window_is_honoured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._client(monkeypatch, datetime(2026, 7, 28, 12, 0, tzinfo=UTC))
+
+        result = await server.tie_recent_activity(
+            date_start="2026-07-28T00:00:00Z", date_end="2026-07-29T00:00:00Z"
+        )
+
+        assert result["window"] == {
+            "start": "2026-07-28T00:00:00.000Z",
+            "end": "2026-07-29T00:00:00.000Z",
+            "timezone": "UTC",
+        }
+        assert result["counts"]["ioe"] == 1
+
+    async def test_malformed_explicit_window_is_a_tool_error(self, fake_client: FakeClient) -> None:
+        result = await server.tie_recent_activity(date_start="yesterday")
+
+        assert "error" in result
+        assert fake_client.calls == []
+
+
+class TestErrorResultsShareOneShape:
+    """Guard refusals carry status 0; the local validation errors did not, so
+    a consumer branching on `status` treated them differently."""
+
+    async def test_unknown_resource_carries_status(self, fake_client: FakeClient) -> None:
+        result = await server.tie_resource_action(resource="nope")
+
+        assert result["status"] == 0
+
+    async def test_missing_id_carries_status(self, fake_client: FakeClient) -> None:
+        for action in ("get", "delete"):
+            result = await server.tie_resource_action(resource="dashboards", action=action)  # type: ignore[arg-type]
+            assert result["status"] == 0, action
+
+    async def test_attacks_points_at_the_right_tool(self, fake_client: FakeClient) -> None:
+        result = await server.tie_resource_action(resource="attacks")
+
+        assert "tie_attacks" in result["error"]
+
+
+class TestDocstringExamplesAreRunnable:
+    """Both escape-hatch docstrings used `attacks` as an example: a resource
+    that is not catalogued and a per-id route that does not exist."""
+
+    def test_resource_action_examples_name_real_resources(self) -> None:
+        doc = server.tie_resource_action.__doc__ or ""
+
+        assert 'resource="attacks"' not in doc
+
+    def test_request_example_path_exists_in_the_api(self) -> None:
+        doc = server.tie_request.__doc__ or ""
+
+        assert "/api/attacks/" not in doc
+
+
+class TestProtectedWritePatternsLiveInTheCatalog:
+    """The catalogue said "any /deviances route" while the code enumerated
+    two regexes -- the one place where the advertised boundary was a sentence
+    someone typed rather than the object the guard reads."""
+
+    def test_server_enforces_the_catalog_object(self) -> None:
+        assert server._PROTECTED_WRITE_PATTERNS is catalog.PROTECTED_WRITE_PATTERNS
+
+    def test_every_pattern_is_advertised_by_route(self) -> None:
+        text = catalog.catalog_as_text()
+        for entry in catalog.PROTECTED_WRITE_PATTERNS:
+            assert entry.route in text, entry.route
+
+
+class TestPagedToolsAnnounceAFullPage:
+    """tie_deviances says "this page is full, there are probably more". Its
+    four paged siblings returned the raw list with no such signal, and
+    tie_deviances_bulk put its one signal under `note` rather than `notes`."""
+
+    async def test_alerts_full_page_is_noted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient(responses={"/api/profiles/1/alerts": [{"id": i} for i in range(3)]})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_alerts(per_page=3)
+
+        assert result["count"] == 3
+        assert any("page" in n for n in result["notes"]), result["notes"]
+
+    async def test_alerts_partial_page_is_silent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient(responses={"/api/profiles/1/alerts": [{"id": 1}]})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_alerts(per_page=3)
+
+        assert result["notes"] == []
+        assert result["alerts"] == [{"id": 1}]
+
+    async def test_deviances_by_checker_full_page_is_noted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeClient(
+            responses={"/api/profiles/1/checkers/7/deviances": [{"id": i} for i in range(2)]}
+        )
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_deviances_by_checker(checker_id=7, per_page=2)
+
+        assert result["notes"]
+        assert len(result["deviances"]) == 2
+
+    async def test_deviances_by_directory_full_page_is_noted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeClient(
+            responses={"/api/infrastructures/1/directories/2/deviances": [{"id": i} for i in range(2)]}
+        )
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_deviances_by_directory(
+            infrastructure_id=1, directory_id=2, per_page=2
+        )
+
+        assert result["notes"]
+        assert len(result["deviances"]) == 2
+
+    async def test_attacks_at_the_limit_are_noted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient(responses={"/api/profiles/1/attacks": [{"id": i} for i in range(2)]})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_attacks(resource_type="directory", resource_value="8", limit=2)
+
+        assert any("limit" in n for n in result["notes"]), result["notes"]
+        assert len(result["attacks"]) == 2
+
+
+class TestGuardBoundariesFromTheAllowedSide:
+    """Mutation testing showed the refusing side of three guards pinned and
+    the allowing side not: an over-broad prefix match, a lost regex anchor,
+    and a dropped warning all left the suite green."""
+
+    async def test_prefix_siblings_are_not_blocked(self, fake_client: FakeClient) -> None:
+        await server.tie_request(method="GET", path="/api/api-keyz")
+
+        assert client_call(fake_client, 0) == ("GET", "/api/api-keyz")
+
+    async def test_protected_prefix_siblings_are_writable(
+        self, fake_client: FakeClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(server, "_read_only", False)
+
+        await server.tie_request(method="PATCH", path="/api/users-extra", body={})
+
+        assert client_call(fake_client, 0) == ("PATCH", "/api/users-extra")
+
+    async def test_search_allow_list_is_anchored(
+        self, fake_client: FakeClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(server, "_read_only", True)
+
+        result = await server.tie_request(method="POST", path="/api/events/search/anything", body={})
+
+        assert "error" in result
+        assert fake_client.calls == []
+
+
+class TestAdObjectSearchShortPageFallback:
+    """The ad-objects walker prefers `_links.next` and falls back to "a short
+    page is the last page" when the API sent no links. Mutation testing showed
+    the fallback unpinned, and it is the same guess tie_deviances_bulk now
+    announces, so it is announced here too -- without flagging `truncated`,
+    because the walker believes the sweep was complete."""
+
+    async def test_short_page_without_links_is_final_and_announced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = {"_embedded": {"ad-objects": [_ad_object(1, "alice")]}}  # no _links at all
+        client = FakeClient(pages={"/api/ad-objects": [page]}, default=page)
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_search_ad_objects(query="zzz", max_scanned=5000)
+
+        assert len(client.calls) == 1
+        assert result["truncated"] is False
+        assert any("_links" in n for n in result["notes"]), result["notes"]
+
+    async def test_explicit_end_of_feed_is_silent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient(responses={"/api/ad-objects": _ad_page([_ad_object(1, "alice")])})
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.tie_search_ad_objects(query="zzz")
+
+        assert result["notes"] == []
+        assert result["truncated"] is False

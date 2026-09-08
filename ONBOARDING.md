@@ -125,8 +125,9 @@ Verify with `claude mcp list`.
 | Windows | `%USERPROFILE%\.claude.json` |
 | Linux / macOS | `~/.claude.json` |
 
-They live under `mcpServers.tenable-tie.env`. Keep that file out of screen
-shares and never copy it into a repository. To change or remove the key:
+They live under `mcpServers.tenable-tie.env`. If `CLAUDE_CONFIG_DIR` is set,
+the file is `$CLAUDE_CONFIG_DIR/.claude.json` instead. Keep that file out of
+screen shares and never copy it into a repository. To change or remove the key:
 
 ```bash
 claude mcp remove tenable-tie -s user   # then re-add
@@ -139,13 +140,18 @@ Store it in the OS keyring and let a wrapper script read it at launch, so no
 file on disk holds the key. macOS:
 
 ```bash
-security add-generic-password -a "$USER" -s tie-api-key -w 'your-key'
+security add-generic-password -a "$USER" -s tenable-ie-api-key -w 'your-key'
 
 mkdir -p ~/.local/bin
 cat > ~/.local/bin/tie-mcp <<EOF
-#!/bin/sh
+#!/bin/bash
+set -euo pipefail
 export TIE_URL="https://<tenant>.tenable.ad"
-export TIE_API_KEY="\$(security find-generic-password -a "\$USER" -s tie-api-key -w)"
+export TIE_VERIFY_SSL=true
+TIE_API_KEY="\$(security find-generic-password -a "\$USER" -s tenable-ie-api-key -w)" || {
+  echo 'tie-mcp: could not read the API key from the login keychain' >&2; exit 1; }
+export TIE_API_KEY
+# Read-only by default; add --allow-writes here only deliberately.
 exec "$PWD/.venv/bin/tenable-tie-mcp" "\$@"
 EOF
 chmod 755 ~/.local/bin/tie-mcp
@@ -153,7 +159,8 @@ chmod 755 ~/.local/bin/tie-mcp
 claude mcp add tenable-tie -s user -- ~/.local/bin/tie-mcp
 ```
 
-On Linux substitute `secret-tool lookup service tie-api-key` for the
+The service name (`tenable-ie-api-key`) must be the same in both commands.
+On Linux substitute `secret-tool lookup service tenable-ie-api-key` for the
 `security` call. On Windows, the equivalent is a small `.cmd` wrapper reading
 from Credential Manager via `cmdkey`/PowerShell's `Get-Secret`.
 </details>
@@ -185,8 +192,10 @@ where the problem is.
 > "Use tie_whoami to show my TIE account."
 
 Your own name, email, and roles come back. `HTTP 401` means the key is wrong
-or picked up stray whitespace. `TIE base URL not set` means `TIE_URL` didn't
-reach the process — check your quoting.
+(leading and trailing whitespace is trimmed, so a stray space is not the
+cause; a key with a newline *inside* it is refused at startup). If the server
+does not start at all, look at its stderr: `TIE base URL not set` means
+`TIE_URL` didn't reach the process — check your quoting.
 
 **2. Basic read**
 
@@ -242,10 +251,11 @@ Also refused — the server is read-only unless explicitly started otherwise.
 
 - **Read-only.** Create, update, and delete are refused. This is deliberate.
 - **Credential endpoints are never readable**, by any tool or method.
-- **`profile_id` defaults to `1`.** IoE/IoA data is profile-scoped and the API
-  does not expose which profile your console has selected. If your console
-  uses a different profile, you will get data from the wrong scope **with no
-  error**. List the profiles first and pass `profile_id` explicitly.
+- **`profile_id` defaults to `1`.** IoE/IoA data is profile-scoped. If your
+  console uses a different profile, you will get data from the wrong scope
+  **with no error**. Ask for the profile list first: `tie_profiles` shows your
+  `preferredProfileId` and which profiles have ever been committed, then pass
+  `profile_id` explicitly.
 - **AD object names and descriptions are attacker-influenceable.** Anything
   with write access to a monitored object can put text in a field that ends up
   in a tool result. The server labels this data as untrusted, but treat model

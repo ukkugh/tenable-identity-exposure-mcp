@@ -17,12 +17,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to commit SHAs (tag in the comment) so a moved tag cannot change
+      # what runs here.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -50,3 +52,20 @@ jobs:
 
       - name: Test
         run: pytest -q
+
+  # The image is the one artefact pytest/ruff/mypy cannot see. USER tie was
+  # verified by hand twice; this makes a regression to root a red build.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Build
+        run: docker build -t tie-mcp:ci .
+
+      - name: Runs as the unprivileged user
+        run: |
+          docker run --rm --entrypoint id tie-mcp:ci | tee /dev/stderr | grep -q 'uid=10001(tie)'
+
+      - name: Entry point starts
+        run: docker run --rm --entrypoint tenable-tie-mcp tie-mcp:ci --help

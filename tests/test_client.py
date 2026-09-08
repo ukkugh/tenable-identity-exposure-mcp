@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from tenable_tie_mcp.client import TIEApiError, TIEClient, TIEConfig
+from tenable_tie_mcp.client import TIEApiError, TIEClient, TIEConfig, TIEConfigError
 
 
 def _config(**kw: object) -> TIEConfig:
@@ -312,3 +312,78 @@ class TestTransportErrors:
         )
 
         assert "TIE_VERIFY_SSL" in str(err)
+
+
+class TestUnusualPathCharactersAreRefused:
+    """Every guard decides on a decoded, normalised view; httpx sends the raw
+    string. Doubly-encoded paths were refused for that reason, but the same
+    divergence exists for a semicolon path parameter, trailing whitespace, an
+    encoded NUL, a backslash, a trailing dot, and non-ASCII look-alikes -- all
+    of which passed the credential guard and reached the wire unchanged. No TIE
+    route needs any of them, so the class is refused rather than predicted."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/api/api-key;x",
+            "/api/api-key ",
+            "/api/api-key%00",
+            "/api/api-key%1f",
+            "/api\\api-key",
+            "/api/api-key.",
+            "/ａｐｉ/api-key",
+            "/api/api-key\u200b",
+            "/api/api-key?x=1",
+            "/api/about#frag",
+        ],
+    )
+    async def test_refused(self, path: str) -> None:
+        client = TIEClient(_config())
+        try:
+            with pytest.raises(TIEApiError) as caught:
+                await client.request("GET", path)
+        finally:
+            await client.close()
+
+        assert "characters" in str(caught.value).lower()
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/api/about",
+            "/api/profiles/1/checkers/2/ad-objects/search",
+            "/api/ad-objects/CN%3Dsvc%20account",
+            "/api/deviances/changed",
+            "api/about",
+        ],
+    )
+    async def test_ordinary_paths_still_pass(self, path: str) -> None:
+        client = TIEClient(_config())
+        try:
+            assert client._normalise_path(path).startswith("/api/")
+        finally:
+            await client.close()
+
+
+class TestConfigWhitespaceIsTrimmed:
+    """A trailing newline in TIE_URL crashed the server with a raw
+    httpx.InvalidURL traceback; a leading space made it start "successfully",
+    lose the cleartext warning, and fail every request; any whitespace in the
+    key made every request fail with LocalProtocolError and nothing sent."""
+
+    def test_url_and_key_are_stripped(self) -> None:
+        cfg = _config(base_url=" https://tie.example\n", api_key=" SENTINEL \n")
+
+        assert cfg.base_url == "https://tie.example"
+        assert cfg.api_key == "SENTINEL"
+
+    def test_cleartext_is_detected_despite_leading_space(self) -> None:
+        assert _config(base_url=" http://tie.example").is_cleartext is True
+
+    def test_control_character_inside_the_url_is_a_config_error(self) -> None:
+        with pytest.raises(TIEConfigError):
+            _config(base_url="https://tie\x0b.example")
+
+    def test_control_character_inside_the_key_is_a_config_error(self) -> None:
+        with pytest.raises(TIEConfigError):
+            _config(api_key="ab\ncd")

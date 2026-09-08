@@ -70,13 +70,14 @@ Turns the Tenable Identity Exposure API into 17 LLM-callable tools spanning both
 The escape hatches above are bounded, and the boundaries are enforced in code rather than asked for in a prompt:
 
 - **Read-only by default.** Non-GET calls are refused unless the server is started with `--allow-writes` / `TIE_ALLOW_WRITES=true`.
-- **Some things are never writable, even then** — console users, roles, SAML/LDAP authentication, syslog and email forwarding, licensing, the monitored AD topology, `/api/login`, and the bulk deviance-mutation routes (which would close findings wholesale).
-- **Credential endpoints are never readable, by any method or tool** — the console API key, the report access token, and the relay linking key. The LDAP and application-settings endpoints stay readable but come back with their password fields stripped.
-- **No absolute URLs**, so the API key cannot be sent to another host.
-- Results that were cut short say so in a `notes` array rather than reading as complete.
+- **Some things are never writable, even then** — console users, roles, SAML/LDAP authentication, syslog and email forwarding, licensing, lockout policy, application and attack-type settings, the monitored AD topology, `/api/login`, the bulk deviance-mutation routes (which would close findings wholesale), the per-profile bulk alert update, and profile deletion. Detection tuning (checker and attack-type options, profile commit) is permitted with `--allow-writes`, and the catalogue says so.
+- **Credential endpoints are never readable, by any method or tool** — the console API key, the report access token, and the relay linking key. The LDAP and application-settings endpoints stay readable but come back with their password fields stripped. The one state-changing GET in the API, `/api/saml-configuration/generate-certificate`, is refused for every method too.
+- **No absolute URLs**, so the API key cannot be sent to another host, and no path characters outside what TIE routes use, so the path the guard inspects is the path that is sent.
+- **Tool annotations**: the 15 read tools carry `readOnlyHint`; `tie_request` and `tie_resource_action` carry `destructiveHint`.
+- Results that were cut short say so in a `notes` array rather than reading as complete; every paged tool returns `{count, notes, ...}`.
 
 None of this replaces server-side authorization: scope the API key to a least-privilege TIE role as well. The network transports (`sse`/`http`) have no authentication of their own — bind them to loopback or front them with an authenticating proxy.
 
 ## How it works
 
-The server wraps the TIE REST API and authenticates with the `X-API-Key` header (`TIE_URL` / `TIE_API_KEY` via environment or CLI flags). It runs over stdio for Claude Desktop / Claude Code, or as an SSE/HTTP network service. Time-aware tools accept a relative `hours=N` window or explicit UTC `date_start`/`date_end`. IoE/IoA data is profile-scoped, so tools take an explicit `profile_id`. By default, deviance and object results are slimmed (descriptions rendered from templates, oversized attribute values dropped); pass `verbose=true` for the full raw payload.
+The server wraps the TIE REST API and authenticates with the `X-API-Key` header (`TIE_URL` / `TIE_API_KEY` via environment or CLI flags). It runs over stdio for Claude Desktop / Claude Code, or as an SSE/HTTP network service. Time-aware tools accept a relative `hours=N` window or explicit UTC `date_start`/`date_end`. IoE/IoA data is profile-scoped; the convenience tools default `profile_id` to 1 and `tie_profiles` reports the user's preferred profile. By default, deviance and object results are slimmed (descriptions rendered from templates, oversized attribute values dropped); pass `verbose=true` for the full raw payload.

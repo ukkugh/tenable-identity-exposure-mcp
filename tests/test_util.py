@@ -12,6 +12,7 @@ from tenable_tie_mcp.util import (
     parse_iso,
     render_description,
     resolve_window,
+    slim_list,
     slim_object,
 )
 
@@ -127,3 +128,38 @@ class TestOversizedValuesDoNotSurviveInTheDescription:
         out = slim_object(self._deviance(huge), verbose=True)
 
         assert out["attributes"][0]["value"] == huge
+
+
+class TestEmptyWindowsAreRefused:
+    """hours=0 and date_start == date_end match nothing, which reads as
+    "nothing happened" rather than "you asked for an empty window"."""
+
+    def test_zero_hours_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="empty"):
+            resolve_window(hours=0)
+
+    def test_equal_bounds_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="empty"):
+            resolve_window(date_start="2026-07-28T06:00:00Z", date_end="2026-07-28T06:00:00Z")
+
+
+class TestNullAttributeValuesDoNotRenderAsNone:
+    """A null attribute value was substituted as the Python literal "None"."""
+
+    def test_null_value_leaves_the_placeholder(self) -> None:
+        deviance = {
+            "description": {"template": "Path <%= GpoPath %> end"},
+            "attributes": [{"name": "GpoPath", "value": None}],
+        }
+
+        assert render_description(deviance) == "Path <%= GpoPath %> end"
+
+
+class TestSlimListDoesNotMutateItsInput:
+    def test_envelope_input_is_left_intact(self) -> None:
+        huge = "x" * (_VALUE_LIMIT + 1)
+        data = {"_embedded": {"deviance": [{"attributes": [{"name": "a", "value": huge}]}]}}
+
+        slim_list(data)
+
+        assert data["_embedded"]["deviance"][0]["attributes"][0]["value"] == huge

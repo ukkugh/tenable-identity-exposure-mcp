@@ -8,6 +8,7 @@ under parent paths and are exposed through dedicated tools in server.py.
 
 from __future__ import annotations
 
+import re
 from typing import NamedTuple
 
 _R = frozenset({"GET"})
@@ -124,6 +125,76 @@ BLOCKED_ENDPOINTS: dict[str, str] = {
     "/api/relays/linking-key": "returns the relay enrolment secret",
 }
 
+# Endpoints whose GET changes state. Read-only mode is defined as "non-GET is
+# refused", which assumes GET is harmless; the spec has one route that is not.
+# It sits under saml-configuration, a resource that is never writable even with
+# --allow-writes, so the write guards would refuse a PATCH there while waving
+# through the GET that actually rotates the certificate. Refused for every
+# method, like BLOCKED_ENDPOINTS.
+SIDE_EFFECT_ENDPOINTS: dict[str, str] = {
+    "/api/saml-configuration/generate-certificate": (
+        "a GET that generates a new SAML certificate; it can break console SSO"
+    ),
+}
+
+
+class ProtectedWrite(NamedTuple):
+    """A write-protected route whose shape is parameterised, so no prefix can
+    express it. `route` is the human form shown in the catalogue; `pattern`
+    matches the canonicalised path; only `methods` are refused, because POST on
+    two of these paths is a search that has to stay available."""
+
+    methods: frozenset[str]
+    route: str
+    pattern: re.Pattern[str]
+
+
+_MUTATING = frozenset({"PATCH", "PUT", "DELETE"})
+
+# Enforced in server.py; declared here so catalog_as_text() lists exactly what
+# the guard reads, instead of a sentence that has to be kept in step by hand.
+#
+# Deviance records ARE the findings: the two deviance routes close every
+# deviance for a checker or an AD object in one call. The per-profile alerts
+# route marks every alert read or archived in one call, emptying the operator's
+# inbox the same way. A profile is the scope of every IoE/IoA record, so
+# deleting one is a topology-class change; renaming it (PATCH) is not.
+PROTECTED_WRITE_PATTERNS: tuple[ProtectedWrite, ...] = (
+    ProtectedWrite(
+        _MUTATING,
+        "/api/profiles/{profileId}/checkers/{checkerId}/deviances",
+        re.compile(r"^/api/profiles/[^/]+/checkers/[^/]+/deviances$"),
+    ),
+    ProtectedWrite(
+        _MUTATING,
+        "/api/profiles/{profileId}/checkers/{checkerId}/ad-objects/{adObjectId}/deviances",
+        re.compile(r"^/api/profiles/[^/]+/checkers/[^/]+/ad-objects/[^/]+/deviances$"),
+    ),
+    ProtectedWrite(
+        _MUTATING,
+        "/api/profiles/{profileId}/alerts",
+        re.compile(r"^/api/profiles/[^/]+/alerts$"),
+    ),
+    ProtectedWrite(
+        frozenset({"DELETE"}),
+        "/api/profiles/{id}",
+        re.compile(r"^/api/profiles/[^/]+$"),
+    ),
+)
+
+# Writes that reconfigure DETECTION rather than the console or the topology,
+# and are deliberately permitted with --allow-writes. Tuning a checker's
+# options is a legitimate reason to enable writes at all; the decision is
+# recorded here so the model, and the reader of the catalogue, are told rather
+# than left to infer it from what is not refused. Changes are staged until
+# /commit is called.
+PERMITTED_TUNING_WRITES: tuple[str, ...] = (
+    "POST /api/profiles/{profileId}/checkers/{checkerId}/checker-options",
+    "POST /api/profiles/{profileId}/attack-types/{attackTypeId}/attack-type-options",
+    "POST /api/profiles/{id}/commit and /unstage",
+    "PATCH /api/profiles/{id} (rename)",
+)
+
 # Endpoints that stay readable but whose responses carry a plaintext credential.
 #
 # Per Tenable's published OpenAPI spec, GET /api/ldap-configuration returns
@@ -164,14 +235,23 @@ def catalog_as_text() -> str:
     lines.append("\nNever accessible through this server, by any method or tool:\n")
     for path, why in BLOCKED_ENDPOINTS.items():
         lines.append(f"  {path:<30} {why}")
+    for path, why in SIDE_EFFECT_ENDPOINTS.items():
+        lines.append(f"  {path:<30} {why}")
     lines.append("\nReadable, but returned with the credential fields stripped:\n")
     for path, what in REDACTED_RESPONSE_ENDPOINTS.items():
         lines.append(f"  {path:<30} {what}")
     lines.append("\nNever writable, in addition to the [RO] resources above:\n")
     for extra in PROTECTED_EXTRA_PATHS:
         lines.append(f"  {extra}")
+    for entry in PROTECTED_WRITE_PATTERNS:
+        lines.append(f"  {'/'.join(sorted(entry.methods))} {entry.route}")
     lines.append(
-        "  PATCH/PUT/DELETE on any /deviances route (they close findings in bulk; "
-        "POST there is a search and is allowed)"
+        "  (POST on the deviance routes is a search and stays available; the "
+        "single-deviance PATCH is covered by the infrastructures block)"
     )
+    lines.append(
+        "\nPermitted with --allow-writes (detection tuning; staged until commit):\n"
+    )
+    for permitted in PERMITTED_TUNING_WRITES:
+        lines.append(f"  {permitted}")
     return "\n".join(lines)

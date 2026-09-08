@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "tenable-tie": {
-      "command": "/absolute/path/to/tenable-ie-mcp/.venv/bin/tenable-tie-mcp",
+      "command": "/absolute/path/to/tenable-identity-exposure-mcp/.venv/bin/tenable-tie-mcp",
       "env": {
         "TIE_URL": "https://your-client.tenable.ad",
         "TIE_API_KEY": "<replace-with-your-api-key>",

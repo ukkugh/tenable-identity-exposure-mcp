@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import posixpath
@@ -12,14 +13,19 @@ import sys
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
+import httpx
 import structlog
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 
 from .catalog import (
     BLOCKED_ENDPOINTS,
     PROTECTED_EXTRA_PATHS,
     PROTECTED_RESOURCES,
+    PROTECTED_WRITE_PATTERNS,
     REDACTED_RESPONSE_ENDPOINTS,
+    SIDE_EFFECT_ENDPOINTS,
     TIE_RESOURCES,
     TIEResource,
     catalog_as_text,
@@ -29,8 +35,28 @@ from .util import iso_utc, parse_iso, render_description, resolve_window, slim_l
 
 log = structlog.get_logger(__name__)
 
+# The Host-header check is the ONLY access control on the sse/http transports,
+# and FastMCP installs its loopback allow-list only when the constructor's
+# `host` is loopback or absent: FastMCP(host="0.0.0.0") stores None, and the
+# middleware then disables the check "for backwards compatibility". This module
+# used to get the protection by accident, because main() assigned the host
+# after construction. Declared here so a refactor cannot switch it off.
+TRANSPORT_SECURITY = TransportSecuritySettings(
+    enable_dns_rebinding_protection=True,
+    allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+    allowed_origins=[
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+        "http://[::1]:*",
+        "https://127.0.0.1:*",
+        "https://localhost:*",
+        "https://[::1]:*",
+    ],
+)
+
 mcp = FastMCP(
     "tenable-tie-mcp",
+    transport_security=TRANSPORT_SECURITY,
     instructions=(
         "Direct MCP interface for Tenable Identity Exposure (TIE). "
         "Use tie_catalog to discover available resources. "
@@ -43,7 +69,8 @@ mcp = FastMCP(
         "resources and the monitored AD topology are never writable. "
         "Credential endpoints (the console API key, the report access token, the relay "
         "linking key) are never readable either, by any method — do not try to retrieve, "
-        "echo, or work around them. The LDAP and application settings stay readable but "
+        "echo, or work around them. The SAML generate-certificate route is refused too: "
+        "it is a GET that changes state. The LDAP and application settings stay readable but "
         "come back with their password fields replaced by a redaction marker; treat that "
         "marker as a value that does not exist, not as one to go and fetch elsewhere. "
         "Do not plan around performing writes unless a write has succeeded. "
@@ -77,6 +104,11 @@ _PROTECTED_RESOURCES: frozenset[str] = PROTECTED_RESOURCES
 # the enforced one cannot drift apart.
 _SECRET_PATHS: tuple[str, ...] = tuple(BLOCKED_ENDPOINTS)
 
+# Endpoints whose GET changes state. The write guards below only run for write
+# verbs, so without this the one state-changing GET in the spec passed both
+# read-only mode and the never-writable protection of its parent resource.
+_SIDE_EFFECT_PATHS: tuple[str, ...] = tuple(SIDE_EFFECT_ENDPOINTS)
+
 # These are deliberately absent from the catalogue, so a model may still name
 # them; answering "unknown resource" would just invite a retry via tie_request.
 _SECRET_RESOURCE_NAMES: dict[str, str] = {
@@ -109,32 +141,23 @@ _REDACTED_VALUE = "<redacted: credential; this server never returns it>"
 _PROTECTED_EXTRA_PATHS: tuple[str, ...] = PROTECTED_EXTRA_PATHS
 
 # Write-protected routes whose shape is parameterised, so no prefix in
-# _PROTECTED_EXTRA_PATHS can express them.
-#
-# Deviance records ARE the findings. The prefix guard already refuses the
-# single-deviance PATCH (it sits under the protected /api/infrastructures), but
-# the two routes below mutate deviances in bulk -- one closes every deviance
-# matching a checker, the other every deviance on an AD object -- and they live
-# under /api/profiles, which is not protected. The guard therefore refused the
-# narrow operation while permitting the far broader one. Blocking the broad
-# routes is the consistent resolution: silently mass-closing findings is the
-# worst failure this server has, and the narrow route stays refused as before.
-#
-# Method-scoped on purpose: POST on the same paths is a SEARCH (the spec calls
-# it "Get all deviances by checker"), and it has to stay available.
-_PROTECTED_WRITE_PATTERNS: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
-    (
-        frozenset({"PATCH", "PUT", "DELETE"}),
-        re.compile(r"^/api/profiles/[^/]+/checkers/[^/]+/deviances$"),
-    ),
-    (
-        frozenset({"PATCH", "PUT", "DELETE"}),
-        re.compile(r"^/api/profiles/[^/]+/checkers/[^/]+/ad-objects/[^/]+/deviances$"),
-    ),
-)
+# _PROTECTED_EXTRA_PATHS can express them. Defined in catalog.py, next to the
+# text that advertises them, so the guard and the catalogue read one object.
+# Method-scoped on purpose: POST on the deviance paths is a SEARCH.
+_PROTECTED_WRITE_PATTERNS = PROTECTED_WRITE_PATTERNS
 
 _WRITE_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _WRITE_ACTIONS: frozenset[str] = frozenset({"create", "update", "delete"})
+
+# What the MCP client is told about each tool. Clients decide auto-approval
+# from these hints; without them a pure read and a raw DELETE look alike.
+# openWorldHint is False because every call goes to one configured console.
+_READ_ONLY_TOOL = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+_WRITE_CAPABLE_TOOL = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
+)
 
 # Resource ids are interpolated into request paths, so they must not be able to
 # carry separators or dot segments.
@@ -185,6 +208,17 @@ def _protected_error(what: str) -> dict[str, Any]:
     }
 
 
+def _side_effect_error(what: str, why: str) -> dict[str, Any]:
+    return {
+        "error": (
+            f"Refused: {what} is {why}. This server refuses it for every method, with or "
+            "without --allow-writes, because read-only mode is defined as 'GET is harmless' "
+            f"and this route is the exception. Never accessible: {', '.join(_SIDE_EFFECT_PATHS)}."
+        ),
+        "status": 0,
+    }
+
+
 def _secret_error(what: str) -> dict[str, Any]:
     return {
         "error": (
@@ -202,6 +236,20 @@ def _secret_error(what: str) -> dict[str, Any]:
 # search, so name matching happens here — against naming attributes only, since
 # scanning every value would hit ACL and certificate blobs instead of names.
 _AD_OBJECT_BATCH = 1000
+
+# Names a model is likely to try as a flat resource that are really nested
+# under a profile and served by a dedicated tool.
+_NESTED_TOOL_HINTS: dict[str, str] = {
+    "attacks": " Attacks are nested under a profile: use tie_attacks.",
+    "alerts": " Alerts are nested under a profile: use tie_alerts.",
+    "deviances": (
+        " Deviances are nested: use tie_deviances, tie_deviances_by_checker, "
+        "tie_deviances_by_directory or tie_deviances_bulk."
+    ),
+    "scores": " Scores are nested under a profile: use tie_scores.",
+    "topology": " Topology is nested under a profile: use tie_topology.",
+    "events": " Events are searched, not listed: use tie_search_events.",
+}
 _NAME_ATTRIBUTES: frozenset[str] = frozenset(
     {"cn", "name", "displayname", "samaccountname", "distinguishedname", "userprincipalname"}
 )
@@ -251,15 +299,42 @@ def _has_next_page(raw: Any) -> bool | None:
     return None
 
 
-def _attribute_contains(obj: dict[str, Any], attribute: str, needle: str) -> bool:
+def _class_tokens(value: Any) -> list[str]:
+    """Split an objectClass attribute value into its class names.
+
+    The live API sends a JSON-stringified array ('["top","person",...]');
+    a delimited string is accepted too, since the serialisation is not
+    documented.
+    """
+    tokens: list[Any]
+    if isinstance(value, list):
+        tokens = value
+    elif isinstance(value, str):
+        text = value.strip()
+        parsed: Any = None
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+        tokens = parsed if isinstance(parsed, list) else re.split(r"[;,]", text)
+    else:
+        return []
+    return [str(t).strip().strip('"').lower() for t in tokens if str(t).strip()]
+
+
+def _structural_class(obj: dict[str, Any]) -> str | None:
+    """The object's most specific class -- the last entry of objectClass.
+
+    objectClass carries the whole inheritance chain, so a computer is also
+    `user` and `person`. Substring matching on that chain made
+    object_class="user" return every computer account as well.
+    """
     for a in obj.get("objectAttributes") or []:
-        if (
-            isinstance(a, dict)
-            and str(a.get("name", "")).lower() == attribute
-            and needle in str(a.get("value", "")).lower()
-        ):
-            return True
-    return False
+        if isinstance(a, dict) and str(a.get("name", "")).lower() == "objectclass":
+            tokens = _class_tokens(a.get("value"))
+            return tokens[-1] if tokens else None
+    return None
 
 
 def _object_name_contains(obj: dict[str, Any], needle: str) -> bool:
@@ -368,9 +443,17 @@ def _protected_resource_for_path(path: str, method: str = "") -> str | None:
         if _covers(path, extra):
             return extra
     canonical = _canonical_path(path)
-    for methods, pattern in _PROTECTED_WRITE_PATTERNS:
-        if method in methods and pattern.match(canonical):
-            return pattern.pattern
+    for entry in _PROTECTED_WRITE_PATTERNS:
+        if method in entry.methods and entry.pattern.match(canonical):
+            return entry.route
+    return None
+
+
+def _side_effect_path_for(path: str) -> str | None:
+    """Return the state-changing-GET endpoint a raw API path targets, if any."""
+    for candidate in _SIDE_EFFECT_PATHS:
+        if _covers(path, candidate):
+            return candidate
     return None
 
 
@@ -390,18 +473,24 @@ def _redacted_path_for(path: str) -> str | None:
     return None
 
 
+def _is_absent(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
 def _strip_credential_fields(value: Any) -> Any:
     """Replace credential-named fields with a marker, recursively.
 
     An empty or absent value is left alone: "no bind password is configured" is
     a real and useful answer, and overwriting it with the marker would tell the
-    reader a secret exists where none does.
+    reader a secret exists where none does. Any other value is replaced
+    whatever its type -- the spec types these fields as strings today, but an
+    encrypted-object or numeric form must not slip through on that basis.
     """
     if isinstance(value, dict):
         return {
             k: (
                 _REDACTED_VALUE
-                if isinstance(k, str) and isinstance(v, str) and v and _CREDENTIAL_FIELD.search(k)
+                if isinstance(k, str) and _CREDENTIAL_FIELD.search(k) and not _is_absent(v)
                 else _strip_credential_fields(v)
             )
             for k, v in value.items()
@@ -442,12 +531,29 @@ def _is_search_post(method: str, path: str) -> bool:
     return any(pattern.match(canonical) for pattern in _READ_ONLY_POST_PATHS)
 
 
+def _full_page_note(count: int | None, page: int, per_page: int) -> list[str]:
+    """The "this page is full, there are probably more" signal.
+
+    `count` is one page's size, not a total. Returning it alone invited the
+    obvious misreading: per_page=50 and count=50 reads as "50 exist".
+    """
+    if count is not None and count >= per_page:
+        return [
+            (
+                f"This is page {page} and it is full ({count} of perPage={per_page}), so "
+                f"there are probably more results. Request page={page + 1} to continue; "
+                "`count` is the size of THIS page, not the total."
+            )
+        ]
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_catalog() -> str:
     """List all available Tenable Identity Exposure API resources and their paths.
 
@@ -456,7 +562,7 @@ async def tie_catalog() -> str:
     return catalog_as_text()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_CAPABLE_TOOL)
 async def tie_request(
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"],
     path: str,
@@ -472,7 +578,7 @@ async def tie_request(
 
     Args:
         method: HTTP method (GET, POST, PUT, PATCH, DELETE).
-        path: API path, e.g. "/api/directories" or "/api/attacks/123".
+        path: API path, e.g. "/api/directories" or "/api/profiles/1/attacks".
         params: Optional query string parameters as a dict.
         body: Optional request body as a dict (used with POST/PUT/PATCH).
 
@@ -490,6 +596,9 @@ async def tie_request(
     secret = _secret_path_for(path)
     if secret is not None:
         return _secret_error(f"{verb} {path}")
+    side_effect = _side_effect_path_for(path)
+    if side_effect is not None:
+        return _side_effect_error(f"{verb} {path}", SIDE_EFFECT_ENDPOINTS[side_effect])
 
     if verb in _WRITE_METHODS:
         protected = _protected_resource_for_path(path, verb)
@@ -506,7 +615,7 @@ async def tie_request(
     return _redact_response(path, data)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_CAPABLE_TOOL)
 async def tie_resource_action(
     resource: str,
     action: Literal["list", "get", "create", "update", "delete"] = "list",
@@ -517,7 +626,7 @@ async def tie_resource_action(
     """Perform CRUD operations on a TIE resource.
 
     Args:
-        resource: Resource name from tie_catalog (e.g. "directories", "attacks", "users").
+        resource: Resource name from tie_catalog (e.g. "directories", "dashboards", "users").
         action: Operation — list, get, create, update, or delete.
         id: Resource ID for get/update/delete operations.
         body: Request body for create/update operations.
@@ -531,8 +640,10 @@ async def tie_resource_action(
     Examples:
         List all directories:      resource="directories", action="list"
         Get directory #5:          resource="directories", action="get", id=5
-        List recent attacks:       resource="attacks", action="list", params={"page": 1}
+        List the IoE checkers:     resource="checkers", action="list"
         Create a dashboard:        resource="dashboards", action="create", body={...}
+    Attacks, alerts, deviances and scores are nested under a profile and have
+    dedicated tools (tie_attacks, tie_alerts, tie_deviances*, tie_scores).
     """
     # Checked before the write split, and before the catalogue lookup: these
     # resources are uncatalogued, so "unknown resource" would be the misleading
@@ -562,7 +673,11 @@ async def tie_resource_action(
     entry = TIE_RESOURCES.get(resource)
     if entry is None:
         available = ", ".join(sorted(TIE_RESOURCES.keys()))
-        return {"error": f"Unknown resource '{resource}'. Available: {available}"}
+        hint = _NESTED_TOOL_HINTS.get(resource, "")
+        return {
+            "error": f"Unknown resource '{resource}'.{hint} Available: {available}",
+            "status": 0,
+        }
 
     base_path = entry.path
 
@@ -575,7 +690,7 @@ async def tie_resource_action(
             method, path, level = "GET", base_path, "collection"
         case "get":
             if id is None:
-                return {"error": "action='get' requires an id"}
+                return {"error": "action='get' requires an id", "status": 0}
             method, path, level = "GET", f"{base_path}/{id}", "item"
         case "create":
             method, path, level = "POST", base_path, "collection"
@@ -587,14 +702,29 @@ async def tie_resource_action(
                 method, path, level = "PATCH", f"{base_path}/{id}", "item"
         case "delete":
             if id is None:
-                return {"error": "action='delete' requires an id"}
+                return {"error": "action='delete' requires an id", "status": 0}
             method, path, level = "DELETE", f"{base_path}/{id}", "item"
         case _:
-            return {"error": f"Unknown action '{action}'. Use: list, get, create, update, delete"}
+            return {
+                "error": f"Unknown action '{action}'. Use: list, get, create, update, delete",
+                "status": 0,
+            }
 
     allowed = entry.item if level == "item" else entry.collection
     if method not in allowed:
-        return {"error": _unsupported_action_message(resource, entry, action, method, level)}
+        return {
+            "error": _unsupported_action_message(resource, entry, action, method, level),
+            "status": 0,
+        }
+
+    # The name-based checks above cannot see routes that are protected by
+    # shape (DELETE /api/profiles/{id}); re-check the path the way tie_request
+    # does, so the two tools enforce one boundary.
+    if method in _WRITE_METHODS and _protected_resource_for_path(path, method) is not None:
+        return _protected_error(f"action='{action}' on resource='{resource}' ({method} {path})")
+    side_effect = _side_effect_path_for(path)
+    if side_effect is not None:
+        return _side_effect_error(f"{method} {path}", SIDE_EFFECT_ENDPOINTS[side_effect])
 
     try:
         data = await client.request(method, path, params=params, json=body)
@@ -603,7 +733,7 @@ async def tie_resource_action(
     return _redact_response(path, data)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_deviances_by_checker(
     checker_id: int,
     profile_id: int = 1,
@@ -632,17 +762,28 @@ async def tie_deviances_by_checker(
     body = {"expression": expression if expression is not None else {}}
     path = f"/api/profiles/{profile_id}/checkers/{checker_id}/deviances"
     try:
-        return slim_list(await client.request("POST", path, params=params, json=body), verbose)
+        data = await client.request("POST", path, params=params, json=body)
     except TIEApiError as exc:
         return {"error": str(exc), "status": exc.status}
+    count = len(data) if isinstance(data, list) else None
+    return {
+        "profileId": profile_id,
+        "checkerId": checker_id,
+        "page": page,
+        "perPage": per_page,
+        "count": count,
+        "notes": _full_page_note(count, page, per_page),
+        "deviances": slim_list(data, verbose),
+    }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_deviances_by_directory(
     infrastructure_id: int,
     directory_id: int,
     page: int = 1,
     per_page: int = 50,
+    resolved: bool = False,
     verbose: bool = False,
 ) -> Any:
     """List IoE deviances for a specific directory (full detail, no date filter).
@@ -652,18 +793,34 @@ async def tie_deviances_by_directory(
         directory_id: Directory id — see resource="directories".
         page: Page number (1-based).
         per_page: Results per page.
+        resolved: Include resolved/closed deviances (default False = active only,
+            the same filter tie_deviances_bulk applies).
         verbose: If False (default), render descriptions and drop giant attribute values.
     """
     client = get_client()
-    params = {"page": page, "perPage": per_page}
+    params: dict[str, Any] = {"page": page, "perPage": per_page}
+    if not resolved:
+        # The API validates this against the enum ["0", "1"].
+        params["resolved"] = "0"
     path = f"/api/infrastructures/{infrastructure_id}/directories/{directory_id}/deviances"
     try:
-        return slim_list(await client.get(path, params=params), verbose)
+        data = await client.get(path, params=params)
     except TIEApiError as exc:
         return {"error": str(exc), "status": exc.status}
+    count = len(data) if isinstance(data, list) else None
+    return {
+        "infrastructureId": infrastructure_id,
+        "directoryId": directory_id,
+        "page": page,
+        "perPage": per_page,
+        "resolved": resolved,
+        "count": count,
+        "notes": _full_page_note(count, page, per_page),
+        "deviances": slim_list(data, verbose),
+    }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_deviances(
     checker_id: int,
     profile_id: int = 1,
@@ -734,15 +891,7 @@ async def tie_deviances(
 
     items = results
     count = len(items) if isinstance(items, list) else None
-    notes: list[str] = []
-    # `count` is this page's size, not the total. Returning it alone invited the
-    # obvious misreading: per_page=50 and count=50 reads as "50 deviances exist".
-    if count is not None and count >= per_page:
-        notes.append(
-            f"This is page {page} and it is full ({count} of perPage={per_page}), so there "
-            "are probably more results. Request page="
-            f"{page + 1} to continue; `count` is the size of THIS page, not the total."
-        )
+    notes = _full_page_note(count, page, per_page)
     return {
         "window": {"start": iso_utc(start), "end": iso_utc(end), "timezone": "UTC"},
         "profileId": profile_id,
@@ -755,7 +904,7 @@ async def tie_deviances(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_attacks(
     resource_type: Literal["infrastructure", "directory", "hostname", "ip"],
     resource_value: str,
@@ -781,7 +930,7 @@ async def tie_attacks(
         date_start: Optional ISO 8601 start of date range.
         date_end: Optional ISO 8601 end of date range.
         include_closed: Include closed attacks (default False).
-        limit: Max results (default 50).
+        limit: Max results (default 50). A result that reaches it says so in `notes`.
         order: Sort order by date, "desc" (newest first) or "asc".
         search: Optional free-text search filter.
     """
@@ -802,17 +951,32 @@ async def tie_attacks(
     if search:
         params["search"] = search
     try:
-        return await client.get(f"/api/profiles/{profile_id}/attacks", params=params)
+        data = await client.get(f"/api/profiles/{profile_id}/attacks", params=params)
     except TIEApiError as exc:
         return {"error": str(exc), "status": exc.status}
+    count = len(data) if isinstance(data, list) else None
+    notes: list[str] = []
+    if count is not None and count >= limit:
+        notes.append(
+            f"Result reached limit={limit}; there may be more attacks. Narrow the date "
+            "range or raise `limit`."
+        )
+    return {
+        "profileId": profile_id,
+        "limit": limit,
+        "count": count,
+        "notes": notes,
+        "attacks": data,
+    }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_alerts(
     profile_id: int = 1,
     page: int = 1,
     per_page: int = 50,
     archived: bool | None = None,
+    read: bool | None = None,
 ) -> Any:
     """List alerts for a security profile.
 
@@ -821,18 +985,30 @@ async def tie_alerts(
         page: Page number (1-based).
         per_page: Results per page.
         archived: Optionally filter by archived status (True/False).
+        read: Optionally filter by read status; read=False lists unread alerts.
     """
     client = get_client()
     params: dict[str, Any] = {"page": page, "perPage": per_page}
     if archived is not None:
         params["archived"] = "true" if archived else "false"
+    if read is not None:
+        params["read"] = "true" if read else "false"
     try:
-        return await client.get(f"/api/profiles/{profile_id}/alerts", params=params)
+        data = await client.get(f"/api/profiles/{profile_id}/alerts", params=params)
     except TIEApiError as exc:
         return {"error": str(exc), "status": exc.status}
+    count = len(data) if isinstance(data, list) else None
+    return {
+        "profileId": profile_id,
+        "page": page,
+        "perPage": per_page,
+        "count": count,
+        "notes": _full_page_note(count, page, per_page),
+        "alerts": data,
+    }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_scores(profile_id: int = 1) -> Any:
     """Get per-directory security scores for a profile.
 
@@ -849,7 +1025,7 @@ async def tie_scores(profile_id: int = 1) -> Any:
         return {"error": str(exc), "status": exc.status}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_topology(profile_id: int = 1) -> Any:
     """Get the Active Directory topology (domains, forests, and trust relationships).
 
@@ -863,7 +1039,7 @@ async def tie_topology(profile_id: int = 1) -> Any:
         return {"error": str(exc), "status": exc.status}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_search_events(
     directory_ids: list[int],
     date_start: str,
@@ -898,7 +1074,7 @@ async def tie_search_events(
         return {"error": str(exc), "status": exc.status}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_whoami() -> Any:
     """Get the current user's identity, roles, and permissions (from the API key)."""
     client = get_client()
@@ -908,7 +1084,7 @@ async def tie_whoami() -> Any:
         return {"error": str(exc), "status": exc.status}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_search_ad_objects(
     query: str,
     directory_id: int | None = None,
@@ -936,10 +1112,12 @@ async def tie_search_ad_objects(
             distinguishedName, userPrincipalName) — not against bulk blobs like
             ntSecurityDescriptor, which would produce meaningless hits.
         directory_id: Restrict to one directory (see resource="directories").
-        object_class: Substring of the objectClass attribute, e.g. "user",
-            "computer", "group", "organizationalUnit". Note this is the LDAP
-            objectClass; the object's own `type` field is the data source
-            (LDAP or SYSVOL), not the object category.
+        object_class: The object's structural (most specific) LDAP class, e.g.
+            "user", "computer", "group", "organizationalUnit"; case-insensitive,
+            exact. objectClass carries the whole inheritance chain, so this
+            compares against its last entry -- "user" does NOT match computer
+            accounts even though they inherit from user. The object's own
+            `type` field is the data source (LDAP or SYSVOL), not the class.
         max_results: Stop after this many matches (default 50).
         max_scanned: Cap on objects fetched while searching (default 5000).
         timestamp: Optional ISO 8601 UTC point in time; defaults to now.
@@ -954,6 +1132,7 @@ async def tie_search_ad_objects(
     last_id: int | None = None
     hit_result_cap = False
     exhausted = False
+    notes: list[str] = []
 
     while scanned < max_scanned and not hit_result_cap:
         batch = min(_AD_OBJECT_BATCH, max_scanned - scanned)
@@ -992,9 +1171,7 @@ async def tie_search_ad_objects(
                 continue
             if directory_id is not None and obj.get("directoryId") != directory_id:
                 continue
-            if class_needle is not None and not _attribute_contains(
-                obj, "objectclass", class_needle
-            ):
+            if class_needle is not None and _structural_class(obj) != class_needle:
                 continue
             if not _object_name_contains(obj, needle):
                 continue
@@ -1004,11 +1181,20 @@ async def tie_search_ad_objects(
                 break
 
         has_next = _has_next_page(raw_page)
-        if has_next is False or (has_next is None and len(items) < batch):
+        if has_next is False:
             exhausted = True
             break
+        if has_next is None and len(items) < batch:
+            # Same guess tie_deviances_bulk makes, announced the same way: the
+            # sweep is believed complete, so `truncated` stays False.
+            exhausted = True
+            notes.append(
+                f"Assumed the directory was exhausted: the last page held {len(items)} "
+                f"objects, fewer than batchSize={batch}, and the API sent no _links to "
+                "confirm. If the API caps its page size this sweep may be incomplete."
+            )
+            break
 
-    notes: list[str] = []
     if hit_result_cap:
         notes.append(f"Stopped at max_results={max_results}; there may be more matches.")
     if not exhausted and not hit_result_cap:
@@ -1021,14 +1207,14 @@ async def tie_search_ad_objects(
         "query": query,
         "scanned": scanned,
         "matched": len(matches),
-        "truncated": bool(notes),
+        "truncated": hit_result_cap or not exhausted,
         "filtering": "client-side (the API offers no server-side search)",
         "notes": notes,
         "objects": matches,
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_checkers_summary() -> Any:
     """Get all IoE checker definitions — essential fields only, no description blobs.
 
@@ -1070,7 +1256,7 @@ async def tie_checkers_summary() -> Any:
     ]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_deviances_bulk(
     profile_id: int | None = None,
     resolved: bool = False,
@@ -1100,9 +1286,9 @@ async def tie_deviances_bulk(
     client = get_client()
     all_deviances: list[Any] = []
     last_id: int | None = None
-    truncated = False
+    notes: list[str] = []
 
-    for _ in range(max_batches):
+    for batch_no in range(1, max_batches + 1):
         params: dict[str, Any] = {"batchSize": batch_size}
         if last_id is not None:
             params["lastIdentifierSeen"] = last_id
@@ -1149,47 +1335,80 @@ async def tie_deviances_bulk(
 
         all_deviances.extend(page_items)
 
-        if raw_count < batch_size:
+        # The API's own pagination signal wins. The short-page heuristic used
+        # to be the only stop condition, so an API that capped the page size
+        # below batch_size returned its first page and the tool stopped there,
+        # silently, on the tool the instructions recommend for planning.
+        has_next = _has_next_page(raw_page)
+        if has_next is False:
+            break
+        if has_next is None and raw_count < batch_size:
+            notes.append(
+                f"Assumed page {batch_no} was the last: it held {raw_count} records, fewer "
+                f"than batch_size={batch_size}, and the API sent no _links to confirm. If "
+                "the API caps its page size below batch_size this result is incomplete -- "
+                "retry with a smaller batch_size and compare counts."
+            )
             break
     else:
-        truncated = True
+        notes.append(
+            f"Truncated at max_batches={max_batches}; increase it or use "
+            f"lastIdentifierSeen={last_id} to continue."
+        )
 
     # Every sibling deviance tool slims by default; this one returned raw records
     # and had no verbose flag at all, so the tool the instructions recommend for
     # remediation planning was also the one that could blow the context window.
-    result: dict[str, Any] = {
+    return {
         "count": len(all_deviances),
         "profileId": profile_id,
         "resolved": resolved,
+        "notes": notes,
         "deviances": [slim_object(d, verbose) for d in all_deviances],
     }
-    if truncated:
-        result["note"] = f"Truncated at max_batches={max_batches}; increase it or use lastIdentifierSeen={last_id} to continue."
-    return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_profiles() -> Any:
-    """List security profiles (id + name).
+    """List security profiles, with the state that explains an empty result.
 
-    IoE/IoA data is scoped to a profile. The console has a *selected* profile that
-    the API does not expose, so pass the right profile_id explicitly to other tools.
+    IoE/IoA data is scoped to a profile, so pass the right profile_id explicitly
+    to other tools. `preferredProfileId` is the calling user's preference from
+    /api/preferences -- the closest thing the API has to "the profile selected
+    in the console" (whether the two always agree is not documented). A profile
+    with hasEverBeenCommitted=false has no data yet; dirty=true means it has
+    staged, uncommitted option changes.
     """
     client = get_client()
+    notes: list[str] = []
     try:
         data = await client.get("/api/profiles")
     except TIEApiError as exc:
         return {"error": str(exc), "status": exc.status}
+    preferred: Any = None
+    try:
+        prefs = await client.get("/api/preferences")
+    except TIEApiError as exc:
+        notes.append(f"preferredProfileId unavailable: {exc}")
+    else:
+        if isinstance(prefs, dict):
+            preferred = prefs.get("preferredProfileId")
+    profiles: Any = data
     if isinstance(data, list):
-        return [
-            {"id": p.get("id"), "name": p.get("name"), "deleted": p.get("deleted", False)}
+        profiles = [
+            {
+                "id": p.get("id"),
+                "name": p.get("name"),
+                "dirty": p.get("dirty"),
+                "hasEverBeenCommitted": p.get("hasEverBeenCommitted"),
+            }
             for p in data
             if isinstance(p, dict)
         ]
-    return data
+    return {"preferredProfileId": preferred, "notes": notes, "profiles": profiles}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def tie_recent_activity(
     hours: float = 12,
     profile_id: int = 1,
@@ -1198,6 +1417,8 @@ async def tie_recent_activity(
     directory_ids: list[int] | None = None,
     max_items: int = 50,
     verbose: bool = False,
+    date_start: str | None = None,
+    date_end: str | None = None,
 ) -> Any:
     """Unified recent-activity timeline of IoE alerts and IoA attacks in one call.
 
@@ -1208,7 +1429,10 @@ async def tie_recent_activity(
     newest-first. All timestamps are UTC.
 
     Args:
-        hours: Look-back window in hours (default 12).
+        hours: Look-back window in hours (default 12). Ignored if date_start is given.
+        date_start: Explicit ISO 8601 UTC start, as in tie_deviances.
+        date_end: Explicit ISO 8601 UTC end (default: now). Without it, alerts
+            dated after "now" (clock skew, or arrivals during the call) are kept.
         profile_id: Security profile id (default 1). See tie_profiles.
         include_ioe: Include IoE deviance alerts (default True).
         include_ioa: Include IoA attacks (default True).
@@ -1220,10 +1444,16 @@ async def tie_recent_activity(
     """
     client = get_client()
     try:
-        start, end = resolve_window(hours=hours)
+        start, end = resolve_window(hours=hours, date_start=date_start, date_end=date_end)
     except ValueError as exc:
         return {"error": f"invalid time window: {exc}", "status": 0}
     window = {"start": iso_utc(start), "end": iso_utc(end), "timezone": "UTC"}
+    # `end` is frozen before any request goes out. With no explicit date_end it
+    # is just "now", and an alert newer than that is clock skew or an arrival
+    # during the call -- still recent, so it is kept. With an explicit end the
+    # bound is the caller's, and what it excludes is counted rather than dropped.
+    bounded_end = date_end is not None
+    after_end = 0
 
     # Resolve directories once (used for IoA scoping and IoE filtering).
     dirs = directory_ids
@@ -1259,7 +1489,14 @@ async def tie_recent_activity(
             except TIEApiError as exc:
                 notes.append(f"IoE alerts error: {exc}")
                 break
-            if not isinstance(alerts, list) or not alerts:
+            if not isinstance(alerts, list):
+                notes.append(
+                    "IoE INCOMPLETE: unexpected response shape from the alert feed "
+                    f"(expected a list, got {sorted(alerts) if isinstance(alerts, dict) else type(alerts).__name__}); "
+                    "no IoE alerts were examined."
+                )
+                break
+            if not alerts:
                 break
             for a in alerts:
                 adate = a.get("date")
@@ -1275,7 +1512,8 @@ async def tie_recent_activity(
                 if when < start:
                     done = True
                     break
-                if when > end:
+                if when > end and bounded_end:
+                    after_end += 1
                     continue
                 if dir_filter is not None and a.get("directoryId") not in dir_filter:
                     continue
@@ -1294,6 +1532,11 @@ async def tie_recent_activity(
                 pending.append((entry, a))
                 ioe_count += 1
             page += 1
+        if after_end:
+            notes.append(
+                f"{after_end} IoE alert(s) dated after the window end were excluded; drop "
+                "date_end to include them."
+            )
         if truncated:
             notes.append(f"IoE truncated at max_items={max_items}; increase it or narrow the window.")
         elif not done and page > _MAX_ALERT_PAGES:
@@ -1380,6 +1623,11 @@ async def tie_recent_activity(
                 notes.append(f"IoA error for directory {did}: {attacks}")
                 continue
             if not isinstance(attacks, list):
+                notes.append(
+                    f"IoA INCOMPLETE for directory {did}: unexpected response shape "
+                    f"(expected a list, got "
+                    f"{sorted(attacks) if isinstance(attacks, dict) else type(attacks).__name__})."
+                )
                 continue
             for atk in attacks:
                 if not isinstance(atk, dict):
@@ -1443,7 +1691,16 @@ def _configure_transport_security(host: str, port: int, allowed: list[str]) -> N
     it is announced rather than done quietly.
     """
     security = getattr(mcp.settings, "transport_security", None)
-    if security is None:  # older mcp releases have no such setting
+    if security is None:
+        # Older mcp releases have no such setting, and on the ones that do a
+        # None here means the Host check is OFF. Either way --allowed-host can
+        # do nothing, which must not pass silently.
+        log.warning(
+            "allowed_host_ignored",
+            allowed_hosts=allowed,
+            detail="this mcp release exposes no transport security settings; the Host "
+            "header is not checked and --allowed-host has no effect",
+        )
         return
 
     names = [f"{host}:{port}", host] if host not in _LOOPBACK_HOSTS and host != "0.0.0.0" else []
@@ -1544,7 +1801,9 @@ def main() -> None:
             verify_ssl=config.verify_ssl,
             read_only=_read_only,
         )
-    except TIEConfigError as exc:
+    except (TIEConfigError, httpx.InvalidURL) as exc:
+        # InvalidURL is what httpx raises for a URL it cannot build a client
+        # for; it used to escape as a raw traceback past this clean exit.
         log.error("tie_config_error", error=str(exc))
         sys.exit(1)
 

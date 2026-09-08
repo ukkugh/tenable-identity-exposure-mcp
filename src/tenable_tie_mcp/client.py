@@ -15,6 +15,19 @@ log = structlog.get_logger(__name__)
 # "%25" is an encoded percent sign, i.e. the start of a second encoding layer.
 _DOUBLE_ENCODED = re.compile(r"%25", re.IGNORECASE)
 
+# The characters a TIE path can legitimately contain: unreserved ASCII plus
+# single percent-encoding. Everything else -- a semicolon path parameter,
+# whitespace, a backslash, a dot outside a dot-segment, a query or fragment,
+# non-ASCII look-alikes -- is a character on which the decoded view the guards
+# inspect and the raw string httpx sends can disagree, and no TIE route needs
+# any of them. Query parameters go through `params`, where they are typed.
+_PATH_ALLOWED = re.compile(r"\A(?:[A-Za-z0-9/_-]|%[0-9A-Fa-f]{2})*\Z")
+# An encoded control character (NUL through US, DEL) is never a legitimate
+# path byte; an upstream that decodes it may truncate the path there.
+_ENCODED_CONTROL = re.compile(r"%(?:[01][0-9A-Fa-f]|7[Ff])", re.IGNORECASE)
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
 # httpx.InvalidURL and httpx.CookieConflict derive from Exception, NOT from
 # httpx.HTTPError, so the handler below would miss them and they would reach the
 # MCP layer as raw exceptions. InvalidURL is reachable from caller input: a
@@ -51,8 +64,14 @@ class TIEConfig:
         env_prefix: str = "TIE_",
     ) -> None:
         pfx = env_prefix
-        self.base_url = (base_url or os.environ.get(f"{pfx}URL", "")).rstrip("/")
-        self.api_key = api_key or os.environ.get(f"{pfx}API_KEY", "")
+        # Stripped, because a trailing newline in TIE_URL crashed startup with a
+        # raw httpx.InvalidURL traceback, a leading space made the server start
+        # "successfully" and then fail every request, and any whitespace in the
+        # key made every request fail before it was sent. A control character
+        # that survives stripping is a configuration error, not something to
+        # hand to the HTTP layer.
+        self.base_url = (base_url or os.environ.get(f"{pfx}URL", "")).strip().rstrip("/")
+        self.api_key = (api_key or os.environ.get(f"{pfx}API_KEY", "")).strip()
         self.verify_ssl = verify_ssl if verify_ssl is not None else (
             os.environ.get(f"{pfx}VERIFY_SSL", "true").strip().lower() not in _FALSEY
         )
@@ -62,6 +81,10 @@ class TIEConfig:
             raise TIEConfigError(f"TIE base URL not set. Provide base_url or set {pfx}URL.")
         if not self.api_key:
             raise TIEConfigError(f"TIE API key not set. Provide api_key or set {pfx}API_KEY.")
+        if _CONTROL_CHARS.search(self.base_url):
+            raise TIEConfigError(f"{pfx}URL contains a control character (newline, tab, ...).")
+        if _CONTROL_CHARS.search(self.api_key):
+            raise TIEConfigError(f"{pfx}API_KEY contains a control character (newline, tab, ...).")
 
         # An http:// URL sends the API key in cleartext on every request. That is
         # strictly worse than the disabled-TLS-verification case the startup log
@@ -122,6 +145,12 @@ class TIEClient:
         # caller-side check inspected. Refuse instead of silently rewriting.
         if any(seg in (".", "..") for seg in unquote(parts.path).split("/")):
             raise ValueError("path traversal segments ('.' and '..') are not allowed")
+        if not _PATH_ALLOWED.match(path) or _ENCODED_CONTROL.search(path):
+            raise ValueError(
+                "path contains characters no TIE route uses (allowed: letters, digits, "
+                "'/', '-', '_' and single percent-encoding; pass query parameters via "
+                "`params`, not in the path)"
+            )
         return "/" + path.lstrip("/")
 
     async def request(

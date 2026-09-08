@@ -73,6 +73,11 @@ def resolve_window(
             f"date_start ({iso_utc(start)}) is after date_end ({iso_utc(end)}); "
             "an inverted window matches nothing"
         )
+    if start == end:
+        raise ValueError(
+            f"the window is empty (start and end are both {iso_utc(start)}); "
+            "hours=0 or date_start == date_end matches nothing"
+        )
     return start, end
 
 
@@ -88,10 +93,12 @@ def render_description(obj: dict[str, Any]) -> str | None:
     template = desc.get("template")
     if not isinstance(template, str):
         return None
+    # A null value is treated like an absent attribute: the placeholder is
+    # left in place rather than rendered as the Python literal "None".
     attrs = {
         a.get("name"): a.get("value")
         for a in (obj.get("attributes") or [])
-        if isinstance(a, dict)
+        if isinstance(a, dict) and a.get("value") is not None
     }
     return _PLACEHOLDER.sub(lambda m: str(attrs.get(m.group(1), m.group(0))), template)
 
@@ -131,15 +138,20 @@ def slim_object(obj: Any, verbose: bool = False) -> Any:
 
 
 def slim_list(data: Any, verbose: bool = False) -> Any:
-    """Apply slim_object across a list (or a {_embedded: {...: [...]}} envelope)."""
+    """Apply slim_object across a list (or a {_embedded: {...: [...]}} envelope).
+
+    Returns a new structure; the input is not modified. The in-place version
+    left a canned response slimmed after its first use, which is harmless in
+    production (every response is a fresh object) and misleading in tests.
+    """
     if verbose:
         return data
     if isinstance(data, list):
         return [slim_object(o, verbose) for o in data]
-    if isinstance(data, dict) and "_embedded" in data:
-        emb = data["_embedded"]
-        if isinstance(emb, dict):
-            for k, v in emb.items():
-                if isinstance(v, list):
-                    emb[k] = [slim_object(o, verbose) for o in v]
+    if isinstance(data, dict) and isinstance(data.get("_embedded"), dict):
+        emb = {
+            k: [slim_object(o, verbose) for o in v] if isinstance(v, list) else v
+            for k, v in data["_embedded"].items()
+        }
+        return {**data, "_embedded": emb}
     return data

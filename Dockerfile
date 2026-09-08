@@ -9,9 +9,9 @@ COPY src/ ./src/
 
 RUN uv pip install --system --no-cache .
 
-ENV TIE_URL=""
-ENV TIE_API_KEY=""
-ENV TIE_VERIFY_SSL="true"
+# No ENV for TIE_URL / TIE_API_KEY / TIE_VERIFY_SSL: they are supplied at run
+# time (docker-compose.yml, or -e). Declaring the key's name as an image ENV
+# bought nothing and drew a BuildKit SecretsUsedInArgOrEnv warning.
 
 # Drop privileges: this process listens on a network port and holds an API key
 # for a security console, so it has no reason to be root. Port 8000 is above

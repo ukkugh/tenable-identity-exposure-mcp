@@ -2,7 +2,12 @@
 
 An [MCP](https://modelcontextprotocol.io) server exposing the **Tenable Identity Exposure** (TIE, formerly Tenable.ad) REST API as tools for LLM clients. Built on `FastMCP` from the official `mcp` SDK.
 
-Verified end-to-end against a live TIE SaaS instance (`v3.120.1`).
+Verified end-to-end against a live TIE SaaS instance (`v3.120.1`) on
+2026-07-28, at the state of commit `c78bc19`. Everything since -- the guard
+hardening, the redaction, `--allowed-host`, the pagination and result-shape
+changes -- is covered by the test suite and the offline OpenAPI spec only; the
+items that still need a live tenant are listed in `fable_적대적검증.md` §8 of
+the workspace that hosts this clone.
 
 > ⚠️ **Disclaimer:** This is **not an officially supported Tenable project**. It was
 > built with assistance from Claude — treat its output as a starting point and
@@ -69,6 +74,28 @@ erasing findings is the worst thing this server could be talked into doing.
 `POST` on the same paths is a search and stays available — TIE models several
 reads as POST.
 
+The same treatment applies to `PATCH`/`PUT`/`DELETE /api/profiles/{p}/alerts`,
+which marks every alert of a profile read or archived in one call (the
+single-alert route `/api/alerts/{id}` stays writable), and to
+`DELETE /api/profiles/{id}`: a profile is the scope of every IoE/IoA record, so
+deleting one is a topology-class change. Renaming a profile is not refused.
+
+**Detection tuning is deliberately permitted with `--allow-writes`.** Creating
+checker options (`/api/profiles/{p}/checkers/{c}/checker-options`), attack-type
+options, and committing or unstaging a profile reconfigure *what is detected*
+rather than the console or the topology, and tuning is a legitimate reason to
+enable writes at all. Note that a checker option can exclude objects from
+detection; changes are staged until `POST /api/profiles/{id}/commit`.
+`tie_catalog` lists these under "Permitted with --allow-writes" so the
+boundary is stated, not inferred.
+
+**One GET is refused for every method.** Read-only mode is defined as
+"non-GET is refused", which assumes GET is harmless. The spec has one route
+that is not: `GET /api/saml-configuration/generate-certificate` generates a
+new SAML certificate and can break console SSO, under a resource that is never
+writable even with `--allow-writes`. It is refused outright, like the
+credential endpoints below.
+
 **Credential endpoints are never *readable* either**, by any method or tool and
 regardless of `--allow-writes`:
 
@@ -111,7 +138,18 @@ report, not secrets to hide. A field that is absent or empty is left as-is, so
 "no bind password is configured" stays a readable answer.
 
 `tie_request` also refuses absolute URLs — only server-relative paths such as
-`/api/about` are accepted, so the API key cannot be sent to another host.
+`/api/about` are accepted, so the API key cannot be sent to another host. It
+refuses paths containing characters no TIE route uses (a `;` path parameter,
+whitespace, `\`, `.` outside a dot-segment, an encoded control character,
+non-ASCII, a `?` query or `#` fragment): every guard decides on a decoded view
+of the path while httpx sends the raw string, and those are exactly the
+characters on which the two can disagree upstream. Query parameters go through
+`params`.
+
+Every tool carries MCP `readOnlyHint`/`destructiveHint` annotations: the 15
+read tools are marked read-only, and `tie_request`/`tie_resource_action` are
+marked write-capable, so a client can auto-approve the former and confirm the
+latter.
 
 None of this replaces server-side authorization. Scope the API key to a
 least-privilege TIE role as well.
@@ -120,8 +158,11 @@ least-privilege TIE role as well.
 
 - Time-aware tools (`tie_recent_activity`, `tie_deviances`) accept a relative
   `hours=N` window or explicit `date_start`/`date_end`. All timestamps are **UTC**.
-- IoE/IoA data is **profile-scoped**. The API does not expose which profile your
-  console has selected, so pass `profile_id` explicitly — use `tie_profiles` to list them.
+- IoE/IoA data is **profile-scoped**, so pass `profile_id` explicitly.
+  `tie_profiles` lists them together with the calling user's `preferredProfileId`
+  (from `/api/preferences`, the closest thing the API has to "the profile the
+  console has selected"), and with `dirty`/`hasEverBeenCommitted`, which explain
+  a profile that returns nothing.
 - By default, deviance/object results are **slimmed**: descriptions are rendered
   from their templates and oversized attribute values (SID lists, member dumps)
   are dropped. Pass `verbose=true` for the full raw payload. This applies to
@@ -130,7 +171,12 @@ least-privilege TIE role as well.
 - Results that were **cut short say so**. Anything that stops at a page cap, a
   result cap, or a failed sub-lookup reports it in a `notes` array, and a
   directory list that cannot be read is an error rather than an empty timeline.
-  Read `notes` before concluding that something does not exist.
+  Every paged tool (`tie_alerts`, `tie_attacks`, `tie_deviances*`) returns
+  `{count, notes, ...}` and says when a page is full; `tie_deviances_bulk`
+  follows the API's `_links.next` and says when it had to guess that a short
+  page was the last one. An unexpected response shape is an error or a note,
+  never an empty result. Read `notes` before concluding that something does
+  not exist.
 
 ## Configuration
 
@@ -235,7 +281,7 @@ For a venv install, point at the venv's launcher:
 {
   "mcpServers": {
     "tenable-tie": {
-      "command": "/absolute/path/to/tenable-ie-mcp/.venv/bin/tenable-tie-mcp",
+      "command": "/absolute/path/to/tenable-identity-exposure-mcp/.venv/bin/tenable-tie-mcp",
       "env": {
         "TIE_URL": "https://your-host.tenable.ad",
         "TIE_API_KEY": "your-key"
@@ -261,7 +307,7 @@ and let it manage the environment:
   "mcpServers": {
     "tenable-tie": {
       "command": "/opt/homebrew/bin/uv",
-      "args": ["run", "--directory", "/absolute/path/to/tenable-ie-mcp", "tenable-tie-mcp"],
+      "args": ["run", "--directory", "/absolute/path/to/tenable-identity-exposure-mcp", "tenable-tie-mcp"],
       "env": {
         "TIE_URL": "https://your-host.tenable.ad",
         "TIE_API_KEY": "your-key"
@@ -284,7 +330,7 @@ docker compose up --build   # reads TIE_URL / TIE_API_KEY from environment
 - "List the monitored directories and their security scores."
 - "Show the latest IoA attacks against directory 8."
 - "What IoE deviances appeared for checker 15 in the last day?" → `tie_deviances`
-- "Show unread alerts for profile 2."
+- "Show unread alerts for profile 2." → `tie_alerts(profile_id=2, read=False)`
 
 ## Notes
 
