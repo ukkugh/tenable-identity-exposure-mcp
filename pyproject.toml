@@ -9,13 +9,17 @@ description = "MCP server for Tenable Identity Exposure"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-    # Lower bound: 1.9.0 is the first release with the streamable-http transport
-    # that --transport http selects; 1.2.0 raises ValueError there.
+    # Lower bound: the oldest release that imports in a fresh environment today.
+    # server.py imports mcp.server.transport_security, which 1.9.x does not have
+    # (ModuleNotFoundError). 1.10.0 through 1.21.0 have it, but import a private
+    # pydantic helper (eval_type_backport) that current pydantic no longer ships,
+    # and they let pip pick that pydantic, so they fail with ImportError instead.
+    # 1.21.1 is the first release free of both; the suite passes on it.
     # Upper bound: mcp 2.0.0 moved mcp.server.fastmcp to mcp.server.mcpserver and
     # renamed FastMCP to MCPServer, so server.py fails to import against it. With
     # the bound open, a fresh `pip install -e .` resolved to 2.0.0 and every clone
     # was dead on arrival with ModuleNotFoundError.
-    "mcp>=1.9.0,<2",
+    "mcp>=1.21.1,<2",
     "httpx>=0.27.0",
     "structlog>=24.0.0",
 ]

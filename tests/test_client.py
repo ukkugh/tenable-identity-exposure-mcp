@@ -217,14 +217,16 @@ class TestDoubleEncodedPaths:
 
         assert "encoded" in str(caught.value).lower()
 
-    async def test_ordinary_encoding_still_works(self) -> None:
-        """Single-encoded paths are normal and must keep working — a DN with a
-        space or a comma arrives percent-encoded."""
+    async def test_single_encoding_is_refused_too(self) -> None:
+        """Single encoding used to be allowed so that a DN could travel in a
+        path. No TIE route takes one: all 127 path parameters in the published
+        spec are `^[0-9]+$`, and /api/ad-objects/{id}, the route this case was
+        written for, does not exist. Allowing it only kept open the encoded
+        forms of every character the path rules refuse."""
         client = TIEClient(_config())
         try:
-            assert client._normalise_path("/api/ad-objects/CN%3Dsvc%20account") == (
-                "/api/ad-objects/CN%3Dsvc%20account"
-            )
+            with pytest.raises(ValueError, match="characters"):
+                client._normalise_path("/api/ad-objects/CN%3Dsvc%20account")
         finally:
             await client.close()
 
@@ -335,6 +337,17 @@ class TestUnusualPathCharactersAreRefused:
             "/api/api-key\u200b",
             "/api/api-key?x=1",
             "/api/about#frag",
+            # The same characters percent-encoded. The literal forms above were
+            # refused, but these passed the single-%XX rule and reached the wire
+            # unrecognised by every guard, which decides on the decoded view.
+            "/api/api-key%3Bx",
+            "/api/api-key%20",
+            "/api/api-key%09",
+            "/api%5Capi-key",
+            "/api/api-key%2Ejson",
+            "/api/api-key%EF%BC%8F",
+            "/api/api-key%3Fx",
+            "/api/about%23frag",
         ],
     )
     async def test_refused(self, path: str) -> None:
@@ -352,8 +365,8 @@ class TestUnusualPathCharactersAreRefused:
         [
             "/api/about",
             "/api/profiles/1/checkers/2/ad-objects/search",
-            "/api/ad-objects/CN%3Dsvc%20account",
             "/api/deviances/changed",
+            "/api/dashboards/3/widgets/7/options",
             "api/about",
         ],
     )

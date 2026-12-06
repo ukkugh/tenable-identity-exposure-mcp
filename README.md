@@ -78,7 +78,10 @@ The same treatment applies to `PATCH`/`PUT`/`DELETE /api/profiles/{p}/alerts`,
 which marks every alert of a profile read or archived in one call (the
 single-alert route `/api/alerts/{id}` stays writable), and to
 `DELETE /api/profiles/{id}`: a profile is the scope of every IoE/IoA record, so
-deleting one is a topology-class change. Renaming a profile is not refused.
+deleting one is a topology-class change. `PATCH /api/profiles/{id}` is
+rename-only: a body carrying any key but `name` is refused, because the same
+call accepts `deleted: true` (a soft delete by another verb) and `directories`
+(a re-scope of every record the profile holds).
 
 **Detection tuning is deliberately permitted with `--allow-writes`.** Creating
 checker options (`/api/profiles/{p}/checkers/{c}/checker-options`), attack-type
@@ -89,11 +92,14 @@ detection; changes are staged until `POST /api/profiles/{id}/commit`.
 `tie_catalog` lists these under "Permitted with --allow-writes" so the
 boundary is stated, not inferred.
 
-**One GET is refused for every method.** Read-only mode is defined as
-"non-GET is refused", which assumes GET is harmless. The spec has one route
-that is not: `GET /api/saml-configuration/generate-certificate` generates a
-new SAML certificate and can break console SSO, under a resource that is never
-writable even with `--allow-writes`. It is refused outright, like the
+**Three GETs are refused for every method.** Read-only mode is defined as
+"non-GET is refused", which assumes GET is harmless. The spec has three routes
+that are not: `GET /api/saml-configuration/generate-certificate` generates a
+new SAML certificate and can break console SSO, and
+`GET /api/email-notifiers/test-message/{id}` and
+`GET /api/syslogs/test-message/{id}` send a test message to the configured mail
+recipients or syslog collector. Each sits under a resource that is never
+writable even with `--allow-writes`. They are refused outright, like the
 credential endpoints below.
 
 **Credential endpoints are never *readable* either**, by any method or tool and
@@ -140,11 +146,12 @@ report, not secrets to hide. A field that is absent or empty is left as-is, so
 `tie_request` also refuses absolute URLs — only server-relative paths such as
 `/api/about` are accepted, so the API key cannot be sent to another host. It
 refuses paths containing characters no TIE route uses (a `;` path parameter,
-whitespace, `\`, `.` outside a dot-segment, an encoded control character,
-non-ASCII, a `?` query or `#` fragment): every guard decides on a decoded view
-of the path while httpx sends the raw string, and those are exactly the
-characters on which the two can disagree upstream. Query parameters go through
-`params`.
+whitespace, `\`, `.` outside a dot-segment, non-ASCII, a `?` query or `#`
+fragment) and any percent-encoding, which would only spell the same characters
+again: every guard decides on a decoded view of the path while httpx sends the
+raw string, and those are exactly the characters on which the two can disagree
+upstream. Every path parameter in the TIE API is numeric, so no route needs
+encoding. Query parameters go through `params`.
 
 Every tool carries MCP `readOnlyHint`/`destructiveHint` annotations: the 15
 read tools are marked read-only, and `tie_request`/`tie_resource_action` are

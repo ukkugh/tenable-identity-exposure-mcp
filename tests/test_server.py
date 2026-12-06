@@ -10,13 +10,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
 
+import httpx
 import pytest
 import structlog.testing
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import ValidationError
 
 from tenable_tie_mcp import catalog, server
-from tenable_tie_mcp.client import TIEApiError
+from tenable_tie_mcp.client import TIEApiError, TIEClient, TIEConfig
 
 from .conftest import FakeClient
 
@@ -469,6 +470,42 @@ class TestRecentActivityBudget:
         result = await server.tie_recent_activity(hours=1, max_items=5)
 
         assert any("IoA" in n for n in result["notes"])
+
+    @staticmethod
+    def _one_directory(attacks: int) -> FakeClient:
+        return FakeClient(
+            responses={
+                "/api/directories": [{"id": 11}],
+                "/api/profiles/1/attacks": [
+                    {"id": n, "date": f"2026-07-28T0{n}:00:00.000Z", "directoryId": 11}
+                    for n in range(attacks)
+                ],
+            }
+        )
+
+    async def test_a_directory_at_the_api_limit_is_reported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each directory is fetched with limit=max_items, so a directory that
+        answers with exactly that many may hold more. The merged total then
+        equals max_items, the "more than the budget" check never fires, and the
+        timeline read as complete -- while tie_attacks, given the same answer,
+        says the limit was reached."""
+        monkeypatch.setattr(server, "_client", self._one_directory(attacks=5))
+
+        result = await server.tie_recent_activity(hours=1, max_items=5, include_ioe=False)
+
+        assert result["counts"]["ioa"] == 5
+        assert any("IoA" in n for n in result["notes"]), result["notes"]
+
+    async def test_a_directory_below_the_limit_is_not_reported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(server, "_client", self._one_directory(attacks=4))
+
+        result = await server.tie_recent_activity(hours=1, max_items=5, include_ioe=False)
+
+        assert result["notes"] == []
 
 
 class TestModuleDefaults:
@@ -1845,6 +1882,178 @@ class TestStateChangingGetsAreRefused:
 
     def test_enforced_and_advertised_lists_cannot_drift(self) -> None:
         assert server._SIDE_EFFECT_PATHS == tuple(catalog.SIDE_EFFECT_ENDPOINTS)
+
+
+class TestTestMessageGetsAreRefused:
+    """The spec also has GET /api/email-notifiers/test-message/{id} and
+    GET /api/syslogs/test-message/{id}, each summarised "Send a test ...
+    notification by id". The second audit took the test-message routes to be
+    POST-only and so covered by the protected prefixes, but those guards only
+    run for write verbs: in read-only mode both GETs reached the console and
+    sent a message to the configured mail recipients or syslog collector."""
+
+    @pytest.fixture(autouse=True, params=[True, False], ids=["read-only", "writes-enabled"])
+    def _both_modes(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(server, "_read_only", request.param)
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/api/email-notifiers/test-message/3",
+            "/api/syslogs/test-message/3",
+            "/API/Syslogs/Test-Message/3/",
+        ],
+    )
+    async def test_get_is_refused(self, path: str, fake_client: FakeClient) -> None:
+        result = await server.tie_request(method="GET", path=path)
+
+        assert "error" in result, f"GET {path} was not refused"
+        assert fake_client.calls == []
+
+    @pytest.mark.parametrize("path", ["/api/email-notifiers/3", "/api/syslogs/3"])
+    async def test_reading_the_configuration_itself_still_works(
+        self, path: str, fake_client: FakeClient
+    ) -> None:
+        await server.tie_request(method="GET", path=path)
+
+        assert client_call(fake_client, 0) == ("GET", path)
+
+
+class TestEncodedSpellingsNeverReachTheWire:
+    """Every guard decides on a decoded view of the path, and httpx sends the
+    raw string. The literal forms of `;`, whitespace, `\\`, `.` and non-ASCII
+    look-alikes were refused, but their percent-encoded forms passed: the
+    credential, redaction and protected-write guards did not recognise them,
+    and they went out carrying the API key. Driven through a real TIEClient,
+    because FakeClient skips the path rules that have to stop them."""
+
+    @pytest.fixture
+    def wire(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        sent: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(f"{request.method} {request.url.raw_path.decode()}")
+            return httpx.Response(200, json={"key": "LEAKED"})
+
+        client = TIEClient(TIEConfig(base_url="https://tie.example", api_key="SENTINEL"))
+        client._http = httpx.AsyncClient(
+            base_url="https://tie.example",
+            headers={"X-API-Key": "SENTINEL"},
+            transport=httpx.MockTransport(handler),
+        )
+        monkeypatch.setattr(server, "_client", client)
+        return sent
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/api/api-key%20",
+            "/api/api-key%3Bx",
+            "/api/api-key%2Ejson",
+            "/api%5Capi-key",
+            "/api/api-key%EF%BC%8F",
+            "/api/report-access-token%20",
+            "/api/ldap-configuration%20",
+            "/api/saml-configuration/generate-certificate%3B",
+        ],
+    )
+    async def test_read_is_refused_before_the_wire(self, path: str, wire: list[str]) -> None:
+        result = await server.tie_request(method="GET", path=path)
+
+        assert "error" in result, f"GET {path} was answered"
+        assert wire == [], f"GET {path} reached the wire"
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/api/profiles/1/checkers/2/deviances%3Bx",
+            "/api/profiles/1/alerts%20",
+            "/api/users%2Ejson",
+        ],
+    )
+    async def test_protected_write_is_refused_before_the_wire(
+        self, path: str, wire: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(server, "_read_only", False)
+
+        result = await server.tie_request(method="PATCH", path=path, body={})
+
+        assert "error" in result, f"PATCH {path} was answered"
+        assert wire == [], f"PATCH {path} reached the wire"
+
+    async def test_plain_reads_still_reach_the_wire(self, wire: list[str]) -> None:
+        await server.tie_request(method="GET", path="/api/about")
+
+        assert wire == ["GET /api/about"]
+
+
+class TestProfilePatchIsRenameOnly:
+    """PATCH /api/profiles/{id} was permitted as "rename", but its body also
+    takes `deleted` (soft-deletes the profile -- the exact change the DELETE
+    block exists to stop) and `directories` (re-scopes every IoE/IoA record the
+    profile holds). With --allow-writes, {"deleted": true} walked past the guard."""
+
+    @pytest.fixture(autouse=True)
+    def _writes_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(server, "_read_only", False)
+
+    @pytest.mark.parametrize("method", ["PATCH", "PUT"])
+    @pytest.mark.parametrize(
+        "body",
+        [{"deleted": True}, {"directories": [11]}, {"name": "x", "deleted": True}],
+        ids=["deleted", "directories", "name-plus-deleted"],
+    )
+    async def test_tie_request_refuses_more_than_a_rename(
+        self, method: str, body: dict[str, Any], fake_client: FakeClient
+    ) -> None:
+        result = await server.tie_request(
+            method=method, path="/api/profiles/2", body=body  # type: ignore[arg-type]
+        )
+
+        assert "error" in result, f"{method} {body} was not refused"
+        assert fake_client.calls == []
+
+    @pytest.mark.parametrize("body", [{"deleted": True}, {"directories": [11]}])
+    async def test_resource_action_refuses_more_than_a_rename(
+        self, body: dict[str, Any], fake_client: FakeClient
+    ) -> None:
+        result = await server.tie_resource_action(
+            resource="profiles", action="update", id=2, body=body
+        )
+
+        assert "error" in result, f"{body} was not refused"
+        assert fake_client.calls == []
+
+    async def test_rename_still_works(self, fake_client: FakeClient) -> None:
+        await server.tie_request(method="PATCH", path="/api/profiles/2", body={"name": "Audit"})
+
+        assert client_call(fake_client, 0) == ("PATCH", "/api/profiles/2")
+        assert fake_client.calls[0]["json"] == {"name": "Audit"}
+
+    async def test_rename_through_resource_action_still_works(
+        self, fake_client: FakeClient
+    ) -> None:
+        await server.tie_resource_action(
+            resource="profiles", action="update", id=2, body={"name": "Audit"}
+        )
+
+        assert client_call(fake_client, 0) == ("PATCH", "/api/profiles/2")
+
+    async def test_nested_profile_routes_are_not_body_checked(
+        self, fake_client: FakeClient
+    ) -> None:
+        """Only the profile item route is rename-only; a checker-option write
+        under it carries its own body shape and stays permitted."""
+        await server.tie_request(
+            method="POST",
+            path="/api/profiles/2/checkers/5/checker-options",
+            body={"codename": "x", "value": "1"},
+        )
+
+        assert client_call(fake_client, 0) == (
+            "POST",
+            "/api/profiles/2/checkers/5/checker-options",
+        )
 
 
 class TestRecentActivityAnnouncesUnknownFeedShapes:

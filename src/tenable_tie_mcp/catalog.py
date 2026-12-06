@@ -126,14 +126,23 @@ BLOCKED_ENDPOINTS: dict[str, str] = {
 }
 
 # Endpoints whose GET changes state. Read-only mode is defined as "non-GET is
-# refused", which assumes GET is harmless; the spec has one route that is not.
-# It sits under saml-configuration, a resource that is never writable even with
+# refused", which assumes GET is harmless; the spec has three routes that are
+# not. Each sits under a resource that is never writable even with
 # --allow-writes, so the write guards would refuse a PATCH there while waving
-# through the GET that actually rotates the certificate. Refused for every
-# method, like BLOCKED_ENDPOINTS.
+# through the GET that acts. Refused for every method, like BLOCKED_ENDPOINTS.
+#
+# The test-message routes have a POST form too, which the protected prefixes
+# already refused; the GET /{id} form ("Send a test ... notification by id")
+# was missed because it is a GET.
 SIDE_EFFECT_ENDPOINTS: dict[str, str] = {
     "/api/saml-configuration/generate-certificate": (
         "a GET that generates a new SAML certificate; it can break console SSO"
+    ),
+    "/api/email-notifiers/test-message": (
+        "a GET that sends a test email to a notifier's configured recipients"
+    ),
+    "/api/syslogs/test-message": (
+        "a GET that sends a test message to a syslog collector"
     ),
 }
 
@@ -142,11 +151,17 @@ class ProtectedWrite(NamedTuple):
     """A write-protected route whose shape is parameterised, so no prefix can
     express it. `route` is the human form shown in the catalogue; `pattern`
     matches the canonicalised path; only `methods` are refused, because POST on
-    two of these paths is a search that has to stay available."""
+    two of these paths is a search that has to stay available.
+
+    `allowed_body_keys`, when set, narrows the refusal to bodies that carry any
+    other key: the write is permitted only while it changes nothing but those
+    fields. An allow-list, so a field the API adds later is refused, not
+    silently writable."""
 
     methods: frozenset[str]
     route: str
     pattern: re.Pattern[str]
+    allowed_body_keys: frozenset[str] | None = None
 
 
 _MUTATING = frozenset({"PATCH", "PUT", "DELETE"})
@@ -158,7 +173,10 @@ _MUTATING = frozenset({"PATCH", "PUT", "DELETE"})
 # deviance for a checker or an AD object in one call. The per-profile alerts
 # route marks every alert read or archived in one call, emptying the operator's
 # inbox the same way. A profile is the scope of every IoE/IoA record, so
-# deleting one is a topology-class change; renaming it (PATCH) is not.
+# deleting one is a topology-class change; renaming it is not. PATCH on the
+# profile is therefore rename-only: its body also accepts `deleted`, which
+# soft-deletes the profile (DELETE by another verb), and `directories`, which
+# re-scopes every record the profile holds.
 PROTECTED_WRITE_PATTERNS: tuple[ProtectedWrite, ...] = (
     ProtectedWrite(
         _MUTATING,
@@ -180,6 +198,12 @@ PROTECTED_WRITE_PATTERNS: tuple[ProtectedWrite, ...] = (
         "/api/profiles/{id}",
         re.compile(r"^/api/profiles/[^/]+$"),
     ),
+    ProtectedWrite(
+        frozenset({"PATCH", "PUT"}),
+        "/api/profiles/{id} with any body key other than `name`",
+        re.compile(r"^/api/profiles/[^/]+$"),
+        allowed_body_keys=frozenset({"name"}),
+    ),
 )
 
 # Writes that reconfigure DETECTION rather than the console or the topology,
@@ -192,7 +216,7 @@ PERMITTED_TUNING_WRITES: tuple[str, ...] = (
     "POST /api/profiles/{profileId}/checkers/{checkerId}/checker-options",
     "POST /api/profiles/{profileId}/attack-types/{attackTypeId}/attack-type-options",
     "POST /api/profiles/{id}/commit and /unstage",
-    "PATCH /api/profiles/{id} (rename)",
+    "PATCH /api/profiles/{id} (rename only: a body with any key but `name` is refused)",
 )
 
 # Endpoints that stay readable but whose responses carry a plaintext credential.

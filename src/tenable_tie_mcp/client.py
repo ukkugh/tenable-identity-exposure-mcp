@@ -15,16 +15,19 @@ log = structlog.get_logger(__name__)
 # "%25" is an encoded percent sign, i.e. the start of a second encoding layer.
 _DOUBLE_ENCODED = re.compile(r"%25", re.IGNORECASE)
 
-# The characters a TIE path can legitimately contain: unreserved ASCII plus
-# single percent-encoding. Everything else -- a semicolon path parameter,
-# whitespace, a backslash, a dot outside a dot-segment, a query or fragment,
-# non-ASCII look-alikes -- is a character on which the decoded view the guards
-# inspect and the raw string httpx sends can disagree, and no TIE route needs
-# any of them. Query parameters go through `params`, where they are typed.
-_PATH_ALLOWED = re.compile(r"\A(?:[A-Za-z0-9/_-]|%[0-9A-Fa-f]{2})*\Z")
-# An encoded control character (NUL through US, DEL) is never a legitimate
-# path byte; an upstream that decodes it may truncate the path there.
-_ENCODED_CONTROL = re.compile(r"%(?:[01][0-9A-Fa-f]|7[Ff])", re.IGNORECASE)
+# The characters a TIE path can legitimately contain. Everything else -- a
+# semicolon path parameter, whitespace, a backslash, a dot outside a
+# dot-segment, a query or fragment, non-ASCII look-alikes -- is a character on
+# which the decoded view the guards inspect and the raw string httpx sends can
+# disagree, and no TIE route needs any of them. Query parameters go through
+# `params`, where they are typed.
+#
+# Percent-encoding is refused as well. It used to be allowed one layer deep so
+# that a DN could travel in a path, which only re-opened every class above in
+# encoded form: "%3B", "%20", "%2E", "%5C" passed this rule and were invisible
+# to the guards. No TIE route takes such a value -- every path parameter in
+# the published spec is `^[0-9]+$`.
+_PATH_ALLOWED = re.compile(r"\A[A-Za-z0-9/_-]*\Z")
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -145,11 +148,11 @@ class TIEClient:
         # caller-side check inspected. Refuse instead of silently rewriting.
         if any(seg in (".", "..") for seg in unquote(parts.path).split("/")):
             raise ValueError("path traversal segments ('.' and '..') are not allowed")
-        if not _PATH_ALLOWED.match(path) or _ENCODED_CONTROL.search(path):
+        if not _PATH_ALLOWED.match(path):
             raise ValueError(
                 "path contains characters no TIE route uses (allowed: letters, digits, "
-                "'/', '-', '_' and single percent-encoding; pass query parameters via "
-                "`params`, not in the path)"
+                "'/', '-' and '_'; no percent-encoding, since every TIE path parameter is "
+                "numeric; pass query parameters via `params`, not in the path)"
             )
         return "/" + path.lstrip("/")
 

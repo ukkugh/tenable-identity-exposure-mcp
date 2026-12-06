@@ -69,8 +69,9 @@ mcp = FastMCP(
         "resources and the monitored AD topology are never writable. "
         "Credential endpoints (the console API key, the report access token, the relay "
         "linking key) are never readable either, by any method — do not try to retrieve, "
-        "echo, or work around them. The SAML generate-certificate route is refused too: "
-        "it is a GET that changes state. The LDAP and application settings stay readable but "
+        "echo, or work around them. The SAML generate-certificate route and the email/syslog "
+        "test-message routes are refused too: they are GETs that act rather than read. "
+        "The LDAP and application settings stay readable but "
         "come back with their password fields replaced by a redaction marker; treat that "
         "marker as a value that does not exist, not as one to go and fetch elsewhere. "
         "Do not plan around performing writes unless a write has succeeded. "
@@ -429,12 +430,21 @@ def _covers(path: str, base_path: str) -> bool:
     return normalised == base or normalised.startswith(base + "/")
 
 
-def _protected_resource_for_path(path: str, method: str = "") -> str | None:
+def _body_within(body: Any, allowed: frozenset[str]) -> bool:
+    """Whether a request body writes nothing but the `allowed` fields."""
+    if body is None:
+        return True
+    return isinstance(body, dict) and set(body) <= allowed
+
+
+def _protected_resource_for_path(path: str, method: str = "", body: Any = None) -> str | None:
     """Return the protected endpoint a raw API path targets, if any.
 
     Nesting matters: the writable route for a monitored directory is
     /api/infrastructures/{i}/directories/{d}, so matching the catalogued base
-    path alone would leave the real mutation route open.
+    path alone would leave the real mutation route open. `body` matters for
+    routes that are protected by what they write rather than by where:
+    PATCH /api/profiles/{id} may rename, but the same call can soft-delete.
     """
     for name in sorted(_PROTECTED_RESOURCES):
         if _covers(path, TIE_RESOURCES[name].path):
@@ -444,8 +454,11 @@ def _protected_resource_for_path(path: str, method: str = "") -> str | None:
             return extra
     canonical = _canonical_path(path)
     for entry in _PROTECTED_WRITE_PATTERNS:
-        if method in entry.methods and entry.pattern.match(canonical):
-            return entry.route
+        if method not in entry.methods or not entry.pattern.match(canonical):
+            continue
+        if entry.allowed_body_keys is not None and _body_within(body, entry.allowed_body_keys):
+            continue
+        return entry.route
     return None
 
 
@@ -601,7 +614,7 @@ async def tie_request(
         return _side_effect_error(f"{verb} {path}", SIDE_EFFECT_ENDPOINTS[side_effect])
 
     if verb in _WRITE_METHODS:
-        protected = _protected_resource_for_path(path, verb)
+        protected = _protected_resource_for_path(path, verb, body)
         if protected is not None:
             return _protected_error(f"{verb} {path}")
         if _read_only and not _is_search_post(verb, path):
@@ -718,9 +731,10 @@ async def tie_resource_action(
         }
 
     # The name-based checks above cannot see routes that are protected by
-    # shape (DELETE /api/profiles/{id}); re-check the path the way tie_request
-    # does, so the two tools enforce one boundary.
-    if method in _WRITE_METHODS and _protected_resource_for_path(path, method) is not None:
+    # shape (DELETE /api/profiles/{id}) or by body (PATCH of anything but the
+    # profile's name); re-check the way tie_request does, so the two tools
+    # enforce one boundary.
+    if method in _WRITE_METHODS and _protected_resource_for_path(path, method, body) is not None:
         return _protected_error(f"action='{action}' on resource='{resource}' ({method} {path})")
     side_effect = _side_effect_path_for(path)
     if side_effect is not None:
@@ -1618,6 +1632,11 @@ async def tie_recent_activity(
                     return did, exc
 
         ioa_items: list[dict[str, Any]] = []
+        # Directories that answered with exactly `limit` attacks may hold more.
+        # The budget check below only fires when the merged total exceeds
+        # max_items, so one busy directory capped at the limit was reported as
+        # a complete window.
+        at_limit: list[int] = []
         for did, attacks in await asyncio.gather(*(fetch_attacks(d) for d in dirs)):
             if isinstance(attacks, TIEApiError):
                 notes.append(f"IoA error for directory {did}: {attacks}")
@@ -1629,6 +1648,8 @@ async def tie_recent_activity(
                     f"{sorted(attacks) if isinstance(attacks, dict) else type(attacks).__name__})."
                 )
                 continue
+            if len(attacks) >= max_items:
+                at_limit.append(did)
             for atk in attacks:
                 if not isinstance(atk, dict):
                     continue
@@ -1651,6 +1672,14 @@ async def tie_recent_activity(
                 f"directories, newest {max_items} kept (max_items={max_items})."
             )
             ioa_items = ioa_items[:max_items]
+        if at_limit:
+            which = "directory" if len(at_limit) == 1 else "directories"
+            notes.append(
+                f"IoA INCOMPLETE: {which} {', '.join(map(str, at_limit))} returned "
+                f"limit={max_items} attacks, the most the API was asked for, so older attacks "
+                "in the window may exist and were NOT fetched. Narrow the window or raise "
+                "max_items."
+            )
         items.extend(ioa_items)
 
     items.sort(key=lambda x: x.get("date") or "", reverse=True)
@@ -1692,8 +1721,9 @@ def _configure_transport_security(host: str, port: int, allowed: list[str]) -> N
     """
     security = getattr(mcp.settings, "transport_security", None)
     if security is None:
-        # Older mcp releases have no such setting, and on the ones that do a
-        # None here means the Host check is OFF. Either way --allowed-host can
+        # Every supported mcp release has this setting, and this module passes
+        # TRANSPORT_SECURITY explicitly, so None means something replaced it --
+        # and a None here means the Host check is OFF. --allowed-host can then
         # do nothing, which must not pass silently.
         log.warning(
             "allowed_host_ignored",
